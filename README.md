@@ -1,241 +1,369 @@
 # beacon-tower
-基于传输层TCP/UDP设计和封装的应用层网络传输协议，目的是为高效开发CS架构项目的数据传输功能提供支持。
 
-## 基于UDP的网络传输协议
-udp对要求实时性业务场景很友好，对udp在进一步设计可以有效避免其缺点，保障了完全性，可靠性，完整性；
-使用本协议可以高效开发实时性场景，分布式场景，低功耗交互式场景的应用，本协议也在实际场景中得到了验证。
+**基于 UDP 传输层封装的应用层网络传输协议**，为 C/S（Client/Server）架构的数据传输提供开箱即用的可靠性与安全能力。
 
+> 当前稳定实现为 **UDP 协议**（tag `v0.0.3`），TCP 版本规划中。项目使用 Go 1.19 编写，**零第三方依赖**，仅用标准库。
 
-### 设计:
+## 特性
 
-数据包:
+- **轻量** — 协议头固定 15 字节，只依赖 Go 标准库
+- **可靠** — 确认应答（ACK）、超时重传、离线积压、磁盘持久化
+- **安全** — 连接认证、动态签名、DES 加密、防重放
+- **实时** — 基于 UDP，无连接开销，天然支持一对多广播
+- **易用** — 业务侧只需注册回调函数，`Get` 提供同步调用语义
+- **可观测** — 内置日志、在线表、心跳时间轮
+
+---
+
+## 一、它解决什么问题
+
+UDP 低延迟、无连接、开销小，非常适合实时通信、分布式节点上报、低功耗交互等场景。但它**不保证送达、不保证顺序、没有连接概念、明文传输**。
+
+直接用裸 UDP 写业务，意味着每个项目都要重复造轮子：客户端在不在线？丢了包要不要重发？服务端宕机期间的数据怎么补回来？数据被抓包了怎么办？
+
+`beacon-tower` 把这些共性工作固化在协议层，业务方只关注「收到数据后做什么」：
+
+| 裸 UDP 的痛点 | 本项目提供的能力 |
+| --- | --- |
+| 无连接、不知道对端是否存活 | 连接认证 + 心跳 + 在线表 + 时间轮剔除 |
+| 丢包无感知 | ACK 确认 + 超时重传 |
+| 服务端宕机期间数据丢失 | 客户端本地积压 + 磁盘持久化 + 重连补发 |
+| 明文传输、可被伪造 | 动态签名 + DES 加密 + 连接码校验 |
+| 一对多要自己管理地址 | `name` 逻辑寻址 + `NoticeAll` 广播 |
+| 异步 IO 写起来繁琐 | 回调注册 + 同步语义的 `Get` |
+
+典型落地场景：实时数据上报、监控 Agent 与中心端通信（`website-monitor` 即基于本项目）、弱网环境下的节点采集。
+
+---
+
+## 二、设计总览
+
+### 2.1 分层设计
+
 ```
-Packet 包设计
-______________________________________________________________________
-|            |              |             |                           |
-| 指令(1字节) |  name(7字节)  | 签名(7字节)  |  data(建议小于533字节)...  |
-|____________|______________|_____________|___________________________|
-
-指令: 区分是什么数据 Connect,Put,Reply,Heartbeat,Notice,Get
-name: 主要场景s端指定广播，name对应多个ip(节点)
-签名: 用于确保数据安全，签名会更具心跳进行动态签发
-data: 传输的数据，不支持分包，建议小于533字节，可以在业务中设计分次传输
-
-封包 : 装载数据 -> 压缩 -> 加密  
-解包 : 解密 -> 解压 -> 匹配指令 -> 验证签名
-
+┌─────────────────────────────────────────────┐
+│  应用层    PutHandle / GetHandle / NoticeHandle   ← 业务只写这里
+├─────────────────────────────────────────────┤
+│  协议层    Packet 封包/解包 · 6 种指令          ← 定长头 + 负载
+├─────────────────────────────────────────────┤
+│  安全与可靠层  签名 · 加密 · 心跳 · ACK · 积压   ← 本项目的核心价值
+├─────────────────────────────────────────────┤
+│  传输层    UDP（net.UDPConn / net.DialUDP）      ← 标准库
+└─────────────────────────────────────────────┘
 ```
 
-是如何提升安全性?
-1. 采用连接认证机制  
-2. IP黑白名单
-3. 动态签名机制   
-4. 数据加解密 
+### 2.2 设计主线
 
-是如何提升可靠性?
-- 心跳与时间轮机制
-- 数据传输确认机制
-- 数据积压机制
-- 数据重传机制
+整个协议围绕三个问题展开，理解这三点就理解了全部设计：
 
-其他?
-- 数据压缩
+1. **怎么在 UDP 上「建立连接」？** → 用 `Connect(code)` 握手 + 动态签名（见 [4.1](#41-连接与动态签名)）
+2. **怎么知道对方收到了？** → 用 `Reply` 应答包携带消息 ID 做 ACK（见 [4.3 可靠传输机制](#43-可靠传输机制)）
+3. **对方不在时数据怎么办？** → 本地积压 + 落盘 + 重连补发（见 [4.3 可靠传输机制](#43-可靠传输机制)）
 
+---
 
-限制: 
-数据包应小而独立，大数据包应在业务层进行拆分
+## 三、协议设计
 
-### 基础
-#### S 端有 Notice(通知), Get(获取) 两种通讯方法
+### 3.1 数据包格式
 
-Notice
-1. 一对多发送通知
-2. 支持重传
-3. 指定节点发送通知
+```
+ 0        1        8        15                              (字节偏移)
++--------+--------+--------+--------------------------------+
+| Command|  name  |  sign  |              data             |
+|  1 B   |  7 B   |  7 B   |         ≤ 540 B（密文）         |
++--------+--------+--------+--------------------------------+
+└─────── 固定 15 字节明文头 ───────┘└──── 变长负载 ────┘
+```
 
-Get
-1. 获取C端数据
-2. 超时报错
-3. 存储C端的连接信息 一个name对应多个连接地址
-4. 最佳场景是设置每个C端独立名称对应一个连接地址
+| 字段 | 长度 | 说明 |
+| --- | --- | --- |
+| `Command` | 1 B | 指令类型，区分 Connect / Put / Reply / Heartbeat / Notice / Get |
+| `name` | 7 B | 逻辑节点名，空格补齐。**一个 name 可对应多个 IP**，是「指定节点广播」的基础 |
+| `sign` | 7 B | 动态签名，随心跳轮换；连接包与心跳包不校验，其余包必须校验 |
+| `data` | 变长 | 业务负载，先压缩再加密。建议 < 533 B，超出仅告警不丢弃，**不支持自动分包** |
 
-#### C 端有 Put(发送), Get(获取) 两种通讯方法
+### 3.2 指令集
 
-Put
-1. 发送数据包
-2. 积压模式: 每个数据包都会被积压，只有当s端确认接收后清除，当心跳包确认后触发积压数据重传
-3. 积压数据持久化: 积压数据包到达一定量被持久化到磁盘，重传时积压数据小于指定值读取持久化数据一半的数据量
-4. C端收到信号量 SIGTERM, SIGINT, SIGKILL, SIGHUP, SIGQUIT 当前积压数据包全部持久化
+```go
+CommandConnect   = 0x0  // 首次连接，携带连接码确认身份
+CommandPut       = 0x1  // 客户端发送数据
+CommandReply     = 0x2  // 应答包（ACK），type 字段指明应答的是哪种指令
+CommandHeartbeat = 0x3  // 心跳
+CommandNotice    = 0x4  // 服务端下发通知
+CommandGet       = 0x5  // 请求获取对端数据
+```
 
-Get
-1. 获取C端数据
-2. 超时报错
+`Reply` 包结构：`Type`（应答的指令）/ `CtxId`（对应消息 ID）/ `Data`（返回内容）/ `StateCode`（0 成功、1 认证失败、2 业务错误）。
 
+### 3.3 封包与解包
 
-### 安全
+```
+封包 PacketEncoder:  装载数据 → Zlib 压缩 → DES-ECB 加密 → 拼接定长头
+解包 PacketDecrypt:  切分头 → DES 解密 → Zlib 解压 → 匹配指令 → 验证签名
+```
 
-1. 使用 DES ECB 对数据包加解密，保障数据被抓包并非明文
-2. 连接Code用于确保两端下发签名的识别
-3. 每次收到心跳包重新颁发签名
-4. 除连接包和心跳包都会确认签名
+业务对象通过 JSON 序列化后放入 `data`（`ObjToByte` / `ByteToObj`）。代码里也保留了 `GzipCompress` 实现作为备选，但当前默认使用 Zlib。
 
-### 如何在弱网环境下保障数据的传输可靠性
-重传:
-S端采用通知的方式广播数据包,在此上设计了确认机制，如果在指定时间内收不到C端的确认包就会触发重传，重传是可配置的;
+> 为什么是「定长头 + 变长负载」？定长头让解包端可以无歧义地切分元数据，且头部只有指令、名称、签名这些路由与控制信息，真正的数据走压缩加密通道，兼顾解析效率与安全性。
 
-积压:
-C端采用Put方式上传数据到S端，在此上设计了数据包积压机制，只有当收到S端对应数据包id的确认包到才会将此条数据包移除,
-在确认连接成功后触发积压包重传，心跳包的时间节点维护积压数据包的持久化;
+---
 
+## 四、关键机制
 
-### 例子
-servers
+### 4.1 连接与动态签名
+
+UDP 没有连接，本项目用一套轻量握手建立「逻辑连接」：
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as Servers
+    C->>S: ① Connect(connectCode)
+    S->>S: ② 校验 code → clientJoin → 生成 7B 随机签名
+    S-->>C: ③ Reply(Connect, sign)
+    C->>C: ④ 存 sign，state=1，SendBacklog 冲刷积压
+    Note over C,S: 每 5 秒
+    C->>S: ⑤ Heartbeat(code)
+    S-->>C: ⑥ 重新生成签名并下发
+    C->>C: ⑦ 更新 sign
+```
+
+- **连接码（connectCode）**：服务端配发的静态凭据，握手时校验，是第一道门。
+- **动态签名**：服务端每次收到连接/心跳都会生成新签名并以 `IP:Port` 为键存储；除连接包和心跳包外，所有包都验签。
+- **为什么随心跳轮换**：即使攻击者抓到一个包，签名也会在下一个心跳（5s）后失效，无法长期重放。
+- 签名失败时服务端回 `StateCode=1` 拒绝，客户端会持续请求签名直到恢复。
+
+### 4.2 心跳与在线管理
+
+| 参数 | 默认值 | 含义 |
+| --- | --- | --- |
+| `HeartbeatTime` | 5 s | 客户端发送心跳周期，发之前先把 `state` 置 0，只有收到服务端回包才重新置 1 |
+| `ServersTimeWheel` | 2 s | 服务端时间轮检查周期 |
+| `HeartbeatTimeLast` | 6 s | 超过该时间无心跳即从在线表剔除（必须大于心跳周期） |
+
+服务端用时间轮扫描连接表，超时则 `ClientDiscard`，并通过 `OnLineTable()` 暴露在线状态供业务查询。这套机制同时承担「保活」和「签名刷新」两个职责。
+
+### 4.3 可靠传输机制
+
+可靠性按数据方向分为两条路径，设计取舍不同：
+
+**路径 A：S → C（Notice 通知）— 确认 + 重传**
+
+1. 服务端为每个目标注册一个 `NoticeData`（含唯一 ID 和确认 channel）。
+2. 下发后等待客户端回 ACK；收到 ACK 则清除待确认项。
+3. 超时未确认则按 `RetryTimer` 间隔重发，最多 `MaxRetry` 次。
+
+> 为什么用重传：服务端是主动推送方，客户端在线时来回很快，重试几次即可覆盖偶发丢包。
+
+**路径 B：C → S（Put 上报）— 积压 + 持久化**
+
+1. 客户端每次 `Put` **先写入 `sync.Map` 积压队列**，只有连接就绪（`state=1`）才实际发包。
+2. 服务端收到后执行对应 `PutHandle`，并回 `ReplyPut(id, 0)` 作为 ACK。
+3. 客户端收到 ACK 才删除该条积压数据。
+4. 积压超过 `10000` 条触发落盘为 `.udb` 行文件并清空内存；收到退出信号时全量落盘。
+5. 重连成功后 `SendBacklog` 发送内存积压，`BacklogLoad` 加载磁盘数据补发。
+
+> 为什么用积压而非简单重传：客户端上报时服务端可能整体宕机或长时间离线，单纯重试没有意义，必须在本地持久化「欠账」，等对方回来再补。
+>
+> 为什么回读限量：只有内存积压 < 5000 条时才加载磁盘数据，且每次只取约一半（5000 条），避免弱网恢复瞬间把流量再次打爆，形成二次雪崩。
+
+---
+
+## 五、通信模型与 API
+
+### 5.1 四种交互
+
+| 方向 | 方法 | 语义 | 特点 |
+| --- | --- | --- | --- |
+| C → S | `Put(label, data)` | 上报数据 | 无返回值，走积压 + ACK 删除，弱网可靠 |
+| C ↔ S | `Get(label, param)` | 请求-响应 | 同步阻塞，超时报错；双端都可发起 |
+| S → C | `Notice(name, label, data, retry)` | 下发通知 | 支持指定节点/广播、确认重传、无返回值 |
+| S → C | `NoticeAll(label, data, retry)` | 广播通知 | 对所有在线 name 逐一 `Notice` |
+
+`Get` 的实现是「发包 + `ctxChan` 等待 + `time.After` 超时」，把异步 UDP 包装成同步调用语义，业务里可以直接当 RPC 用。
+
+### 5.2 Server API
+
+```go
+udp.NewServers(addr string, port int, conf ...ServersConf) (*Servers, error)
+s.Run()                                                    // 启动接收循环 + 时间轮
+s.PutHandleFunc(label, func(s *Servers, c *ClientInfo, body []byte))
+s.GetHandleFunc(label, func(s *Servers, param []byte) (int, []byte))
+s.Notice(name, label string, data []byte, retry *NoticeRetry) (string, error)
+s.NoticeAll(label string, data []byte, retry *NoticeRetry)
+s.SetNoticeRetry(maxRetry, retryTimer int) *NoticeRetry     // retryTimer 单位 ms
+s.Get(label, name string, param []byte) ([]byte, error)
+s.GetAtIP(label, name, ip string, param []byte) ([]byte, error)
+s.GetAtNameTimeOut(timeOut int, label, name string, param []byte) ([]byte, error)
+s.OnLineTable() map[string]*ClientConnInfo                  // 在线表
+s.GetServersName() string
+```
+
+`ClientInfo`（Put 回调可拿到对端信息）：`Name` / `Addr *net.UDPAddr` / `Interactive` / `PacketSize`。
+
+### 5.3 Client API
+
+```go
+udp.NewClient(host string, conf ...ClientConf) (*Client, error)   // host: "ip:port"
+c.Run()                                                    // 启动心跳 + 接收循环
+c.Put(label string, data []byte)
+c.Get(label string, param []byte) ([]byte, error)
+c.GetTimeOut(label string, param []byte, timeOut int) ([]byte, error)
+c.GetHandleFunc(label, func(c *Client, param []byte) (int, []byte))
+c.NoticeHandleFunc(label, func(c *Client, data []byte))
+c.SendBacklog()                                            // 手动冲刷积压
+c.Close()
+```
+
+---
+
+## 六、快速开始
+
+### 安装
+
+```bash
+go get github.com/mangenotwork/beacon-tower/udp
+```
+
+> `udp/` 是独立 Go module，导入路径为 `github.com/mangenotwork/beacon-tower/udp`。
+
+### 服务端
+
 ```go
 package main
 
 import (
-	"github.com/mangenotwork/beacon-tower/udp"
-	"fmt"
-	"os"
-	"time"
+    "github.com/mangenotwork/beacon-tower/udp"
 )
 
-// 保存c端put来的数据
-var testFile = "test.txt"
-
 func main() {
-	// 初始化 s端
-	servers, err := udp.NewServers("0.0.0.0", 12345)
-	if err != nil {
-		panic(err)
-	}
-	// 定义put方法
-	servers.PutHandleFunc("case1", Case1)
-	servers.PutHandleFunc("case2", Case2)
-	// 定义get方法
-	servers.GetHandleFunc("case3", Case3)
-	// 每5秒发送一个通知
-	go func() {
-		for {
-			time.Sleep(5 * time.Second)
-			servers.OnLineTable()
-			// 发送一个通知
-			rse, rseErr := servers.Notice("", "testNotice", []byte("testNotice"),
-				servers.SetNoticeRetry(2, 3000))
-			if rseErr != nil {
-				udp.Error(rseErr)
-				continue
-			}
-			udp.Info(rse)
-		}
-	}()
-	// 启动servers
-	servers.Run()
-}
+    s, err := udp.NewServers("0.0.0.0", 12345)
+    if err != nil { panic(err) }
 
-func Case1(s *udp.Servers, body []byte) {
-	udp.Info("收到的数据: ", string(body))
-	// 发送get,获取客户端信息
-	rse, err := s.Get("getClient", "", []byte("getClient"))
-	if err != nil {
-		return
-	}
-	udp.Info(string(rse), err)
-}
+    // 注册 Put 处理：客户端上报的数据会放到这里
+    s.PutHandleFunc("report", func(s *udp.Servers, c *udp.ClientInfo, body []byte) {
+        udp.Info("收到 ", c.Name, " 的数据: ", string(body))
+    })
 
-func Case2(s *udp.Servers, body []byte) {
-	file, err := os.OpenFile(testFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		udp.Error(err)
-	}
-	defer func() {
-		_ = file.Close()
-	}()
-	content := []byte(string(body) + "\n")
-	_, err = file.Write(content)
-	if err != nil {
-		panic(err)
-	}
-}
+    // 注册 Get 处理：客户端 Get("hello") 时会调用这里
+    s.GetHandleFunc("hello", func(s *udp.Servers, param []byte) (int, []byte) {
+        return 0, []byte("hello from " + s.GetServersName())
+    })
 
-func Case3(s *udp.Servers, param []byte) (int, []byte) {
-	udp.Info("获取到的请求参数  param = ", string(param))
-	return 0, []byte(fmt.Sprintf("服务器名称 %s.", s.GetServersName()))
+    s.Run() // 阻塞运行
 }
-
 ```
 
-client端
+### 客户端
+
 ```go
 package main
 
 import (
-	"github.com/mangenotwork/beacon-tower/udp"
-	"fmt"
-	"time"
+    "fmt"
+    "time"
+    "github.com/mangenotwork/beacon-tower/udp"
 )
 
 func main() {
-	// 定义客户端
-	client, err := udp.NewClient("192.168.3.86:12345")
-	if err != nil {
-		panic(err)
-	}
-	// get方法
-	client.GetHandleFunc("getClient", CGetTest)
-	// 通知方法
-	client.NoticeHandleFunc("testNotice", CNoticeTest)
-	// 每两秒发送一些测试数据
-	go func() {
-		n := 0
-		for {
-			n++
-			time.Sleep(2 * time.Second)
-			// put上传数据到服务端的 case2 方法
-			client.Put("case2", []byte(fmt.Sprintf("%d | hello : %d", time.Now().UnixNano(), n)))
-			udp.Info("n = ", n)
-			// get请求服务端的 case3 方法
-			rse, err := client.Get("case3", []byte("test"))
-			if err != nil {
-				udp.Error(err)
-				continue
-			}
-			udp.Info("get 请求返回 = ", string(rse))
-		}
-	}()
+    c, err := udp.NewClient("127.0.0.1:12345")
+    if err != nil { panic(err) }
 
-	// 运行客户端
-	client.Run()
-}
+    // 注册通知处理：服务端 Notice("node1", ...) 时触发
+    c.NoticeHandleFunc("cmd", func(c *udp.Client, data []byte) {
+        udp.Info("收到通知: ", string(data))
+    })
 
-func CGetTest(c *udp.Client, param []byte) (int, []byte) {
-	udp.Info("获取到的请求参数  param = ", string(param))
-	return 0, []byte(fmt.Sprintf("客户端名称 %s.", c.DefaultClientName))
-}
+    go func() {
+        for i := 0; ; i++ {
+            time.Sleep(2 * time.Second)
+            c.Put("report", []byte(fmt.Sprintf("第 %d 条数据", i+1)))
+            rsp, err := c.Get("hello", nil)
+            if err == nil { udp.Info("Get 返回: ", string(rsp)) }
+        }
+    }()
 
-func CNoticeTest(c *udp.Client, data []byte) {
-	udp.Info("收到来自服务器的通知，开始执行......")
-	udp.Info("data = ", string(data))
+    c.Run()
 }
 ```
 
-#### 更多例子
+### 启用安全配置
 
-- 基础例子:  _examples/udp_base
-- 一对多: _examples/udp_onemany
-- 安全配置: _examples/udp_security
+双端必须使用相同的 `connectCode` 和 8 字节 `secretKey`：
 
+```go
+// 服务端
+s, _ := udp.NewServers("0.0.0.0", 12346,
+    udp.SetServersConf("s1", "123456", "abc12345"))
 
-## 基于TCP的网络传输协议
+// 客户端
+c, _ := udp.NewClient("127.0.0.1:12346",
+    udp.SetClientConf("node1", "123456", "abc12345"))
+```
 
-TODO...
+更多例子见 [`_examples/udp_base`](./_examples/udp_base)、[`_examples/udp_onemany`](./_examples/udp_onemany)、[`_examples/udp_security`](./_examples/udp_security)。
 
+---
 
-## 版本
+## 七、配置与调优
 
-v0.0.1
-- 基于udp传输协议的基础设计和实现
-- udp传输协议的实例
+| 配置项 | 位置 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| 名称 `name` | `SetServersConf` / `SetClientConf` | `servers` / `client` | 最长 7 字节，不能含 `@`（`@` 用于在线表 key 拼接） |
+| 连接码 | `SetConnectCode` / 配置 | `c` | 双端必须一致 |
+| 密钥 `secretKey` | `SetSecretKey` / 配置 | `12345678` | **必须 8 字节**，双端必须一致 |
+| Get 超时 | `GetTimeOut` / `GetAtNameTimeOut` | 1000 ms | 单位毫秒 |
+| 通知重试 | `SetNoticeRetry(max, timer)` | 10 次 / 100 ms | 超时时间自动算作 `(max+1)×timer` |
+| 积压阈值 | `backlogCountMax/Min`（源码常量） | 10000 / 5000 | 超过上限落盘，低于下限才回读 |
+| 日志 | `udp.CloseLog()` / `udp.SetLogFile(name)` | 输出到 stdout | 前者关闭日志，后者写入带日期的日志文件 |
 
-v0.0.2
+---
 
+## 八、设计约束与已知限制
+
+客观说明当前实现的边界，便于评估是否适合你的场景：
+
+1. **数据包小且独立**：`data` 建议 < 533 B，协议**不支持自动分包**，大数据请在业务层拆分后分次传输。
+2. **并发安全**：服务端 `CMap` / `onLineTable` / 处理器 map 目前是普通 `map`，而接收循环按包起 goroutine 处理。高并发场景建议自行加读写锁或等待后续版本加固；`GetDataMap` / `NoticeDataMap` 已使用 `sync.Map`。
+3. **加密强度为「够用级」**：DES-ECB + 默认硬编码密钥 + `math/rand` 生成签名，适合内网或可信环境；公网高安全场景建议替换为 AES-GCM + 密码学随机源 + 配置化密钥。
+4. **IP 黑白名单**：README 早期规划中的能力，当前代码仅有 `// TODO`，尚未实现。
+5. **信号持久化**：`SIGKILL` 不可被进程捕获，因此该信号的落盘钩子实际不会触发；`SIGTERM` / `SIGINT` / `SIGHUP` / `SIGQUIT` 可正常落盘。
+6. **签名全局存储**：`signMap` 为包级变量，同一进程内多个 `Servers` 实例会共享，且无过期清理。
+7. **TCP 版本**：`tcp/` 目录目前只有版本文件，尚未实现。
+
+---
+
+## 九、项目结构
+
+```
+beacon-tower/
+├── udp/                       # UDP 协议实现（独立 Go module）
+│   ├── protocol.go            # 数据包编解码、压缩、加密
+│   ├── commandCode.go         # 指令定义
+│   ├── constant.go            # 常量与错误定义
+│   ├── sign.go                # 签名生成与校验
+│   ├── servers.go             # 服务端：接收循环、时间轮、Notice/Get/Reply
+│   ├── client.go              # 客户端：心跳、Put/Get、积压冲刷
+│   ├── backlog.go             # 积压队列与 .udb 持久化
+│   ├── get.go / put.go / notice.go  # 交互数据结构与回调类型
+│   ├── utils.go               # 日志、雪花 ID、工具函数
+│   └── version.go
+├── tcp/                       # TCP 协议（规划中）
+├── _examples/                 # 基础 / 一对多 / 安全配置示例
+├── go.mod
+└── README.md
+```
+
+## 十、版本与路线图
+
+| 版本 | 内容 |
+| --- | --- |
+| v0.0.1 | UDP 协议基础设计与实现、示例 |
+| v0.0.2 | 打包发布、Put 回调增加 `ClientInfo` |
+| v0.0.3 | 当前稳定版本（tag） |
+
+规划中：S 端 `Set` 应答直达、Get 针对 `ClientInfo` 下发、Ping 探测工具、TCP 协议实现。完整清单见 [`TODOLIST.md`](./TODOLIST.md)。
+
+## License
+
+MIT，详见 [LICENSE](./LICENSE)。

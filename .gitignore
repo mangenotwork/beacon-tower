@@ -26,4 +26,7 @@ go.work
 *.log
 *.udb
 
+# WorkBuddy 项目数据目录（本地记忆/配置，不纳入版本控制）
+.workbuddy/
+
 
