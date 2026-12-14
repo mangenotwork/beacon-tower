@@ -1,0 +1,59 @@
+# 统一换行符策略（迭代 0 引入）
+#
+# 背景：Windows 上 core.autocrlf=true 时，.go 文件工作区是 CRLF，
+#       而 gofmt 期望/输出 LF，导致 `gofmt -l .` 把全部文件误报为「未格式化」。
+#       这里把仓库内容统一规范为 LF：Linux CI checkout 后 gofmt 门禁才有意义。
+#
+# 说明：
+#   - `* text=auto eol=lf`：凡被 git 判定为文本的文件，仓库内存 LF、checkout 也用 LF。
+#   - `*.go text eol=lf`：Go 源码显式强制 LF（gofmt 只接受 LF，CRLF 会被判定为格式不符）。
+#   - 二进制文件标记 binary：禁止 git 做行尾转换/文本 diff，避免损坏内容。
+#
+# 注意：本文件对「工作区已有 CRLF 文件」不会立即改变现状，
+#       需要一次 `git add --renormalize .` 才会把索引里的换行统一（由迭代 0 统一处理）。
+
+# ---- 默认：文本文件一律 LF ----
+* text=auto eol=lf
+
+# ---- 源码与模块文件 ----
+*.go text eol=lf
+*.mod text eol=lf
+*.sum text eol=lf
+
+# ---- 文档与配置 ----
+*.md text eol=lf
+*.txt text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.sh text eol=lf
+*.gitignore text eol=lf
+*.gitattributes text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+LICENSE text eol=lf
+
+# ---- 二进制例外（禁止行尾转换与文本 diff）----
+# 客户端积压队列的持久化文件（BacklogLoad 读取的 *.udb）
+*.udb binary
+# 图片
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+# 压缩包与归档
+*.zip binary
+*.gz binary
+*.tgz binary
+*.tar binary
+*.7z binary
+# 可执行/动态库
+*.exe binary
+*.dll binary
+*.so binary
+*.dylib binary
+*.bin binary
+# 文档类二进制
+*.pdf binary

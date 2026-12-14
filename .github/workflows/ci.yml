@@ -1,0 +1,182 @@
+# beacon-tower CI —— 迭代 0 门禁骨架（v0.1.0 之前）
+# 目标：先把 gofmt / build / vet / test(-race) / bench / nightly fuzz 这条流水线固化下来，
+#       让后续每次重构都有可回归的基线。
+# 当前是骨架：bench 回归阈值尚未接入（只归档输出），fuzz 时长暂定 60s，二者在后续版本收紧。
+# 注意：根模块与 udp 子模块都没有 go.sum，setup-go 一律关闭 cache（cache: false）。
+# 门禁范围不含 _examples/：示例将在 v0.3 重写，届时再纳入 gofmt 校验。
+
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  schedule:
+    # 每天 03:17 UTC（北京时间 11:17）跑一次 nightly fuzz
+    - cron: '17 3 * * *'
+
+# 同一分支/PR 只保留最新一次运行，自动取消旧运行；
+# group 里带上 event_name，避免 nightly schedule 反过来取消正在跑的 push 运行。
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1) 格式门禁：只校验 udp/ 与 tcp/，不含 _examples/
+  # ---------------------------------------------------------------------------
+  format:
+    name: gofmt (udp + tcp)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go (stable)
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Check gofmt (excluding _examples)
+        run: |
+          out="$(gofmt -l udp tcp)"
+          if [ -n "$out" ]; then
+            echo "::error::以下文件未通过 gofmt，请本地执行 gofmt -w 并提交："
+            echo "$out"
+            exit 1
+          fi
+          echo "gofmt clean: udp/ tcp/ 全部已格式化"
+
+  # ---------------------------------------------------------------------------
+  # 2) 构建 + vet + 测试矩阵
+  #    ubuntu: Go 1.19 / 1.21 / stable（最低支持版本、过渡版本、最新版）
+  #    windows / macos: 仅 stable（Windows 本地无 cgo，测试不带 -race）
+  # ---------------------------------------------------------------------------
+  test:
+    name: test (${{ matrix.os }}, go ${{ matrix.go }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            go: '1.19'
+          - os: ubuntu-latest
+            go: '1.21'
+          - os: ubuntu-latest
+            go: stable
+          - os: windows-latest
+            go: stable
+          - os: macos-latest
+            go: stable
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+
+      - name: Build root module
+        run: go build ./...
+
+      - name: Vet root module
+        run: go vet ./...
+
+      - name: Build udp module
+        working-directory: udp
+        run: go build ./...
+
+      - name: Vet udp module
+        working-directory: udp
+        run: go vet ./...
+
+      # Linux/macOS：带 race + 覆盖率；Windows 上没有 cgo/gcc，-race 不可用
+      - name: Test udp (race + coverage)
+        if: runner.os != 'Windows'
+        working-directory: udp
+        run: go test -race -covermode=atomic -coverprofile=coverage.out ./...
+
+      - name: Test udp (Windows, no race)
+        if: runner.os == 'Windows'
+        working-directory: udp
+        run: go test ./...
+
+      # 集成测试（integration_test.go）带 !race 约束：v0.0.3 库内存在无锁读写（PLAN.md C2），
+      # -race 下必然报竞态，因此集成测试单独跑一次非 race 模式。v0.1 修复 REL-01/REL-12 后
+      # 应移除该约束并合并到上面的 -race 步骤。Windows 的测试步骤本来就不带 -race，已覆盖。
+      - name: Test udp (integration, no race, ubuntu stable)
+        if: runner.os == 'Linux' && matrix.go == 'stable'
+        working-directory: udp
+        run: go test -count=1 -timeout 300s ./...
+
+      # 只上传一份覆盖率，避免多个矩阵任务重复 artifact
+      - name: Upload coverage (ubuntu + stable only)
+        if: runner.os == 'Linux' && matrix.go == 'stable'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-udp
+          path: udp/coverage.out
+          if-no-files-found: warn
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 3) 基准测试：只在 push 上跑，输出归档；阈值回归检测留到后续版本
+  # ---------------------------------------------------------------------------
+  bench:
+    name: benchmark (udp)
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go (stable)
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Run benchmarks
+        working-directory: udp
+        run: |
+          set +e
+          go test -bench . -benchmem -run '^$' ./... > bench.txt 2>&1
+          status=$?
+          cat bench.txt
+          exit $status
+
+      - name: Upload benchmark output
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-udp
+          path: udp/bench.txt
+          if-no-files-found: warn
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 4) nightly fuzz：只在 schedule 触发；FuzzPacketDecrypt 由迭代 0 测试落地
+  # ---------------------------------------------------------------------------
+  fuzz-nightly:
+    name: nightly fuzz (FuzzPacketDecrypt)
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go (stable)
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Run fuzz target
+        working-directory: udp
+        run: go test -run '^$' -fuzz=FuzzPacketDecrypt -fuzztime=60s .
