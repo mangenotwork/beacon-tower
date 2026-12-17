@@ -184,6 +184,18 @@ func (b *backlog) len() int {
 	return b.items.Len()
 }
 
+// item 返回指定 ID 的积压项快照（用于 ACK 回调里拿到 label 等元数据）。
+func (b *backlog) item(id int64) (backlogItem, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	elem, ok := b.index[id]
+	if !ok {
+		return backlogItem{}, false
+	}
+	it := elem.Value.(*backlogItem)
+	return backlogItem{ID: it.ID, Label: it.Label, Body: cloneBacklogBytes(it.Body)}, true
+}
+
 // pending 返回内存积压的 FIFO 快照（不删除任何数据）。
 // limit<=0 表示全部；Body 为深拷贝，调用方修改返回值不会影响内部状态。
 func (b *backlog) pending(limit int) []backlogItem {

@@ -66,7 +66,7 @@ func TestHandlerRegistrationErrors(t *testing.T) {
 	}
 	defer func() { _ = s.Stop() }()
 
-	putFn := func(*Servers, *ClientInfo, []byte) {}
+	putFn := func(*Servers, *ClientInfo, []byte) error { return nil }
 	if err := s.PutHandleFunc("dup", putFn); err != nil {
 		t.Fatalf("首次注册 put: %v", err)
 	}

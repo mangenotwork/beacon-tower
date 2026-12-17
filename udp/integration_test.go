@@ -32,11 +32,12 @@ func TestIntegrationBasicFlows(t *testing.T) {
 	noticeCh := make(chan []byte, 8)
 
 	s := startTestServers(t, shortServerOpts()...)
-	if err := s.PutHandleFunc("put", func(_ *Servers, _ *ClientInfo, body []byte) {
+	if err := s.PutHandleFunc("put", func(_ *Servers, _ *ClientInfo, body []byte) error {
 		select {
 		case putCh <- append([]byte(nil), body...):
 		default:
 		}
+		return nil
 	}); err != nil {
 		t.Fatalf("注册 put: %v", err)
 	}
@@ -143,10 +144,11 @@ func TestIntegrationMultiClientIsolation(t *testing.T) {
 	var mu sync.Mutex
 	var received []string
 	s := startTestServers(t, shortServerOpts()...)
-	if err := s.PutHandleFunc("put", func(_ *Servers, _ *ClientInfo, body []byte) {
+	if err := s.PutHandleFunc("put", func(_ *Servers, _ *ClientInfo, body []byte) error {
 		mu.Lock()
 		received = append(received, string(body))
 		mu.Unlock()
+		return nil
 	}); err != nil {
 		t.Fatalf("注册 put: %v", err)
 	}
@@ -211,8 +213,9 @@ func TestIntegrationMultiClientIsolation(t *testing.T) {
 func TestIntegrationLossyRecovery(t *testing.T) {
 	var putN int64
 	s := startTestServers(t, shortServerOpts()...)
-	if err := s.PutHandleFunc("put", func(_ *Servers, _ *ClientInfo, _ []byte) {
+	if err := s.PutHandleFunc("put", func(_ *Servers, _ *ClientInfo, _ []byte) error {
 		atomic.AddInt64(&putN, 1)
+		return nil
 	}); err != nil {
 		t.Fatalf("注册 put: %v", err)
 	}
@@ -255,8 +258,9 @@ func TestIntegrationLossyRecovery(t *testing.T) {
 func TestIntegrationACKLossDedup(t *testing.T) {
 	var putN int64
 	s := startTestServers(t, shortServerOpts()...)
-	if err := s.PutHandleFunc("put", func(_ *Servers, _ *ClientInfo, _ []byte) {
+	if err := s.PutHandleFunc("put", func(_ *Servers, _ *ClientInfo, _ []byte) error {
 		atomic.AddInt64(&putN, 1)
+		return nil
 	}); err != nil {
 		t.Fatalf("注册 put: %v", err)
 	}
@@ -338,8 +342,9 @@ func TestIntegrationNoticeRetryDedup(t *testing.T) {
 func TestIntegrationServerRestartReconnect(t *testing.T) {
 	var delivered int64
 	s1 := startTestServers(t, shortServerOpts()...)
-	if err := s1.PutHandleFunc("put", func(_ *Servers, _ *ClientInfo, _ []byte) {
+	if err := s1.PutHandleFunc("put", func(_ *Servers, _ *ClientInfo, _ []byte) error {
 		atomic.AddInt64(&delivered, 1)
+		return nil
 	}); err != nil {
 		t.Fatalf("注册 put: %v", err)
 	}
@@ -371,8 +376,9 @@ func TestIntegrationServerRestartReconnect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("重启服务端监听同端口失败: %v", err)
 	}
-	if err := s2.PutHandleFunc("put", func(_ *Servers, _ *ClientInfo, _ []byte) {
+	if err := s2.PutHandleFunc("put", func(_ *Servers, _ *ClientInfo, _ []byte) error {
 		atomic.AddInt64(&delivered, 1)
+		return nil
 	}); err != nil {
 		t.Fatalf("s2 注册 put: %v", err)
 	}
@@ -448,11 +454,12 @@ func TestIntegrationBacklogPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("监听重启后的服务端失败: %v", err)
 	}
-	if err := s2.PutHandleFunc("put", func(_ *Servers, _ *ClientInfo, body []byte) {
+	if err := s2.PutHandleFunc("put", func(_ *Servers, _ *ClientInfo, body []byte) error {
 		if string(body) != "persisted-payload" {
 			t.Errorf("补发内容 = %q，期望 persisted-payload", body)
 		}
 		atomic.AddInt64(&delivered, 1)
+		return nil
 	}); err != nil {
 		t.Fatalf("s2 注册 put: %v", err)
 	}

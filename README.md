@@ -2,7 +2,7 @@
 
 **基于 UDP 的应用层网络传输协议库**：为 C/S（Client/Server）架构提供认证加密、确认重传、消息分片重组、断线补发、积压持久化与可嵌入的生命周期管理。
 
-> 当前实现为 `udp/` 子模块的 **v0.1.0「可信」重构**（对应 [PLAN.md](./PLAN.md) 迭代 1，修复 C1–C15；原计划 v0.2 的 REL-05/REL-06「线格式 v2 + 消息分片重组」已并入本次交付）。线格式与 v0.0.3 **不兼容**，双端必须同时升级。
+> 当前实现为 `udp/` 子模块的 **v0.1.0「可信」重构**（对应 [PLAN.md](./PLAN.md) 迭代 1，修复 C1–C15；原计划 v0.2 的 REL-05/REL-06「线格式 v2 + 消息分片重组」，以及 §4.3 易用性与 API 的 DX-02/03/06/07 均已并入本次交付）。线格式与 v0.0.3 **不兼容**，双端必须同时升级。
 > Go 1.19+，**零第三方依赖**（仅标准库）。TCP 尚未实现。
 
 ## 特性
@@ -14,6 +14,7 @@
 - **大消息分片** — 单条消息超出单个分片容量时自动分片，接收端按包头 `msgID` 重组（默认单条 ≤ 64 KiB，可配 1 KiB–1 MiB）；每片独立 AEAD 与独立 `counter`，分片丢失靠整条消息重传与 msgID 去重补齐。
 - **断线补发** — 积压可落盘（`长度 + CRC32 + JSON` 追加写），`Stop` 时压缩整理；重启或重连后自动补发。内存积压有上限，弱网恢复按批补发，避免瞬间雪崩。
 - **可嵌入** — `New` 只构造（`NewServers` 额外 bind 端口），`Start` / `Run` / `Wait` / `Stop`（幂等）；不接管信号、不 `os.Exit`，信号与退出流程由宿主程序决定。
+- **易用性 API（§4.3 DX-02/03/06/07）** — 关键路径 `Context` 化（`Client.PutContext`/`GetContext`/`PingContext`，`Servers.GetContext`/`GetAtIPContext`/`GetFromClientContext`）；handler 可注销（`RemovePutHandleFunc`/`RemoveGetHandleFunc`/`RemoveNoticeHandleFunc`）；`Put` 处理器返回 `error` 时服务端回 `StatusHandlerError`，客户端可通过 `PutResult` 回调观测被拒消息；导出 `StatusCode` / `HandlerCode` / `RemoteError`，业务码可 `errors.As` 取；`Put` 回调里拿到的 `ClientInfo` 可直接 `Set`/`GetFromClient` 回推；`Client.Ping` 用空 `ping` 指令测 RTT。
 - **实例隔离** — 没有任何包级全局状态（旧版的 `signMap` / `backlog` / `GetDataMap` / `NoticeDataMap` 均已移除）；同进程可跑多个 `Servers` / `Client` 实例。
 - **访问控制与抗滥用** — 默认凭据（内置 `connectCode` + `defaultSecret`）在构造时直接返回 `ErrInsecureDefaults`，必须显式配置凭据（仅开发/测试可 `WithInsecureDefaults(true)` 放行）；服务端可选每 IP 令牌桶限速、握手应答超请求 4 倍即丢弃防放大；IP（精确 IP/CIDR v4/v6）与客户端名称黑白名单，deny 优先。
 - **密钥轮换** — 服务端 `RotateSecret(newSecret, grace)` 在宽限期内兼容旧密钥、已建立会话不受影响；`RotateConnectCode(code)` 换连接码；客户端 `RotateSecret(newSecret)` 立即用新密钥重新握手。
@@ -60,15 +61,19 @@ func main() {
 	}
 
 	// 注册 Put 处理器；重复注册同一 label 返回 ErrHandlerExists。
-	if err := s.PutHandleFunc("report", func(s *udp.Servers, c *udp.ClientInfo, body []byte) {
+	// 返回值 error 是 DX-03 语义：返回 nil 表示处理成功；返回 error（或 panic）时
+	// 服务端回 StatusHandlerError，客户端可通过 PutResultHandleFunc 观察到被拒消息。
+	if err := s.PutHandleFunc("report", func(s *udp.Servers, c *udp.ClientInfo, body []byte) error {
 		log.Printf("收到 %s(%s) 上报: %s", c.Name, c.Addr, body)
+		return nil
 	}); err != nil {
 		log.Fatal("PutHandleFunc: ", err)
 	}
 
-	// 注册 Get 处理器：客户端 Get("hello", ...) 时调用；第一个返回值为业务码（0 表示成功）。
+	// 注册 Get 处理器：客户端 Get("hello", ...) 时调用；
+	// 第一个返回值为业务码，0 表示成功（udp.HandlerOK）。
 	if err := s.GetHandleFunc("hello", func(s *udp.Servers, param []byte) (int, []byte) {
-		return 0, []byte("hello from " + s.GetServersName())
+		return udp.HandlerOK, []byte("hello from " + s.GetServersName())
 	}); err != nil {
 		log.Fatal("GetHandleFunc: ", err)
 	}
@@ -123,6 +128,16 @@ func main() {
 		log.Fatal("NoticeHandleFunc: ", err)
 	}
 
+	// DX-03：观察每条 Put 的最终结果（成功也会回调；被拒绝时 Err 为 *RemoteError）。
+	// 回调在收包 worker 中执行，不能阻塞（见「已知限制」）。
+	if err := c.PutResultHandleFunc(func(_ *udp.Client, r udp.PutResult) {
+		if r.Err != nil {
+			log.Printf("Put 被拒绝: label=%s status=%s err=%v", r.Label, r.Status, r.Err)
+		}
+	}); err != nil {
+		log.Fatal("PutResultHandleFunc: ", err)
+	}
+
 	if err := c.Start(); err != nil {
 		log.Fatal("Start: ", err)
 	}
@@ -159,7 +174,21 @@ func main() {
 
 1. 先启动服务端，再启动客户端；两端 `connectCode` 与 `secret` 必须完全一致且显式配置（`secret` ≥ 16 字节；使用内置默认凭据时两端都会在构造阶段返回 `ErrInsecureDefaults`），否则握手静默失败（双方只会累积认证失败计数，不会回错误包）。
 2. `Client.Start()` 会**立即**发起首次 `Connect`（不再等待第一个心跳周期）；若服务端未就绪或凭据不一致，客户端会按退避持续重试，期间 `Get` 返回 `ErrNotConnected` 属正常。
-3. `_examples/` 目录仍是 **v0.0.3 旧 API**（`SetServersConf`、`udp.Info`、无错误返回的 `Put` 等），**已过期、不能编译**；它将在 v0.3 重写，CI 目前也不校验该目录。请以上面的示例为准，不要参考 `_examples/`。
+3. `_examples/` 已重写为**单个 module**：`_examples/go.mod`（`require github.com/mangenotwork/beacon-tower/udp v0.0.0` + `replace github.com/mangenotwork/beacon-tower/udp => ../udp`），目录为 `basic/server|client`、`notice/server|client`、`security/server|client`、`embed`。运行方式：`cd _examples && go run ./basic/server`（客户端另开终端执行 `go run ./basic/client`），其余示例同理；`embed` 在同一进程内同时跑服务端与客户端并演示 `Set`/`GetFromClient`。CI 在 Linux stable 上对 `_examples` 执行 `go build ./... && go vet ./...`，gofmt 门禁也包含 `_examples`。
+4. handler 的错误语义（DX-03）：服务端 `PutHandleFunc` 的 handler 返回非 nil `error`（或 panic）时回 `StatusHandlerError`，客户端把该消息移出积压不再重试，并通过 `PutResult` 回调给出 `Err=*RemoteError`；`Get` handler 返回非 0 业务码时调用方仍会拿到应答数据，同时 `Get` 返回 `*RemoteError`（`errors.As` 可取 `HandlerCode`）。
+
+### 示例（`_examples/`）
+
+`_examples/` 是**独立的单个 Go module**（`require github.com/mangenotwork/beacon-tower/udp v0.0.0` + `replace ... => ../udp`），所有示例都可直接编译运行。先 `cd _examples`，再按需执行：
+
+| 示例 | 运行命令 | 内容 |
+| --- | --- | --- |
+| basic | `go run ./basic/server` / `go run ./basic/client` | 最小可用服务端与客户端：Put/Get、`PutResult` 回调、`Ping` |
+| notice | `go run ./notice/server` / `go run ./notice/client` | S → C 通知与逐节点 ACK（`NoticeAll` + `NoticeRetry`） |
+| security | `go run ./security/server` / `go run ./security/client` | 显式凭据、IP 白名单、每 IP 限速、`WithServerName` 身份校验 |
+| embed | `go run ./embed` | 单进程同时跑服务端与客户端，演示生命周期与 `Set`/`GetFromClient` |
+
+源码入口：[_examples/basic/server/main.go](./_examples/basic/server/main.go)、[_examples/basic/client/main.go](./_examples/basic/client/main.go)、[_examples/notice/server/main.go](./_examples/notice/server/main.go)、[_examples/notice/client/main.go](./_examples/notice/client/main.go)、[_examples/security/server/main.go](./_examples/security/server/main.go)、[_examples/security/client/main.go](./_examples/security/client/main.go)、[_examples/embed/main.go](./_examples/embed/main.go)；module 定义见 [_examples/go.mod](./_examples/go.mod)。CI 在 Linux stable 上对 `_examples` 执行 `go build ./... && go vet ./...`（gofmt 门禁含该目录）。
 
 ---
 
@@ -196,16 +225,19 @@ func main() {
 
 > 与 v0.0.3 的区别：旧版包头中的明文签名与 DES-ECB 均已移除；不再有「Zlib 后紧接负载」的布局。**新旧线格式互不兼容**，旧包会被当作认证失败/畸形包丢弃。
 
-**指令码**（线格式事实，常量本身未导出）：
+**指令码**（`commandCode` 枚举本身未导出；`StatusCode` / `HandlerCode` 已导出，见下）：
 
 | 值 | 指令 | 用途 |
 | --- | --- | --- |
 | `0x0` | connect | 首次握手（bootstrap 包；负载为 JSON：`code`（连接码）+ 16 B 随机 `client_nonce`，都在 AEAD 密文内） |
 | `0x1` | put | 客户端上报（需要服务端 ACK） |
-| `0x2` | reply | 应答：ACK / Get 响应 / 连接应答 |
+| `0x2` | reply | 应答：ACK / Get 响应 / 连接应答 / Ping 回包 |
 | `0x3` | heartbeat | 心跳（保活 + 触发服务端刷新 `lastSeen`） |
 | `0x4` | notice | 服务端下发通知（需要客户端 ACK） |
 | `0x5` | get | 请求-响应（双端都可发起） |
+| `0x6` | ping | 空包探测：请求只带包头 `msgID`（无负载），服务端收到后立即回 `reply`（`type=ping`、`state=ok`），用于 `Client.Ping` 测 RTT（DX-07） |
+
+> 状态码 `StatusCode`（`StatusOK`/`StatusAuthFail`/`StatusBadRequest`/`StatusHandlerError`）与业务码常量 `HandlerCode`（`HandlerOK`/`HandlerBadRequest`/`HandlerNotFound`）已导出（DX-03），用于解释 `reply` 中的 `state_code` 与 `handler_code`；指令码枚举本身仍不导出。
 
 **负载结构**（JSON 序列化，内部协议结构不导出；`[]byte` 字段会被 JSON 编码为 base64；`msgID` 与分片信息已在包头，负载中不再重复）：
 
@@ -214,7 +246,7 @@ func main() {
 | put | `label`、`body` |
 | get | `label`、`param`（请求参数；应答统一走 reply） |
 | notice | `label`、`data` |
-| reply | `type`（应答的指令）、`state_code`、`handler_code`（Get 处理器首返回值）、`data` |
+| reply | `type`（应答的指令）、`state_code`（`StatusCode`：ok/auth_failed/bad_request/handler_error）、`handler_code`（Get 处理器首返回值，`HandlerCode` 约定 0=成功）、`data` |
 | connect 请求 | `code`（连接码）、`client_nonce`（16 B 随机挑战，服务端必须回显） |
 | connect 应答 | `client_nonce`（回显挑战）、`session_salt`（8 字节服务端随机盐）、`server_name`（服务端名称，供客户端可选校验） |
 
@@ -306,9 +338,12 @@ Client                                          Servers
 1. `Put(label, data)` 先在本地完成编码与大小校验（编码后超过 `maxMessage` 或分片数超过 `maxFragments` 立即返回 `ErrMessageTooLarge`）。
 2. 写入**实例级**积压队列（先入队成功才返回），若当前已连接则立即发送一次；内容超过单个分片容量时自动分片，每片独立 AEAD 与 `counter`。
 3. 服务端收到 `put` 后按「客户端 name + 包头 msgID」去重（大消息在分片重组完成后才执行业务）：
-   - 首次收到：执行 `PutHandleFunc`，然后回 `Reply(put, msgID, state=0)` 作为 ACK（ACK 通过包头 msgID 关联，负载里不再带 ID）；
+   - 首次收到：执行 `PutHandleFunc`，然后回 `Reply(put, msgID, state)` 作为 ACK（ACK 通过包头 msgID 关联，负载里不再带 ID）：
+     - handler 返回 `nil` → `state=StatusOK`（0）；
+     - handler 返回 `error` 或 panic → `state=StatusHandlerError`（3），并记服务端告警/错误日志；
+     - label 未注册、负载无法解析等 → `state=StatusBadRequest`（2）。
    - 重复收到（ACK 丢失后的重传、跨重连重放）：**不再执行业务**，只补发 ACK；已处理过的大消息的重复分片也直接补 ACK，不再重组。
-4. 客户端收到 ACK 才从积压删除；服务端返回 `state=2`（如 label 未注册、handler panic）时客户端放弃该消息并记错误日志。
+4. 客户端收到 ACK 才从积压删除：`StatusOK` 正常确认；`StatusHandlerError`/`StatusBadRequest` 时放弃该消息（不再重试）并记错误日志；两种结果都会触发 `PutResultHandleFunc` 回调（`PutResult{Label, MsgID, Status, Err}`，被拒时 `Err` 为 `*RemoteError`）。`StatusAuthFail` 表示会话失效，客户端直接转入重连、不触发该回调。
 5. 已连接但未 ACK 的消息由**独立补发循环**在线重传：默认每 `WithDrainInterval`（50ms）扫描一轮积压，同一消息两次重传之间至少间隔 `heartbeat/2`（默认 2.5s，下限 50ms），每轮最多 `WithBacklogBatch` 条（默认 64），逐条发送（必要时重新分片）。补发节奏与心跳解耦，弱网恢复更快。
 
 > 语义是**至少一次（at-least-once）**：网络/重连可能让同一条消息到达多次，服务端 msgID 去重保证业务处理器不重复执行。去重窗口按客户端名称维护，默认 4096 个 msgID（见「已知限制」）。
@@ -333,14 +368,23 @@ Client                                          Servers
 ### 4. Get（同步请求-响应）
 
 - 客户端 `Get` / `GetTimeout` 向服务端发起；服务端 `Get` / `GetAtIP` / `GetAtNameTimeOut` / `GetAtIPTimeOut` 向客户端发起。超时参数类型均为 `time.Duration`；`name` 为空等价于名称 `"client"`。
+- `Context` 版本（DX-02）：`Client.GetContext(ctx, label, param)`、`Servers.GetContext(ctx, label, name, param)`、`GetAtIPContext`、`GetFromClientContext`；`ctx` 取消/到期返回 `ctx.Err()`，单次请求的等待上限仍由 `WithGetTimeout`（或显式 `timeout` 参数）控制。
 - 请求与应答通过包头 msgID 关联（负载里不再带 ID）：响应方回 `reply` 时复用请求的 msgID。
-- 默认超时 `WithGetTimeout`（1500 ms）；超时返回 `ErrTimeout`，目标不在线返回 `ErrNotFound`，对端返回非 0 状态码返回 `ErrRemoteError`。
+- 默认超时 `WithGetTimeout`（1500 ms）；超时返回 `ErrTimeout`，目标不在线返回 `ErrNotFound`。对端返回非 `StatusOK` 状态时返回 `*RemoteError{Status, HandlerCode}`；handler 返回非 0 业务码时**数据照常返回**，同时返回 `*RemoteError{Status: StatusOK, HandlerCode: 码}`，可用 `errors.As(err, &re)` 取业务码，且 `errors.Is(err, ErrRemoteError)` 恒成立（`RemoteError.Unwrap` 指向该哨兵）。
+- 业务码约定（DX-03）：`ServersGetFunc` / `ClientGetFunc` 的首返回值 `0` 表示成功（`HandlerOK`），其余由业务自定义（预定义 `HandlerBadRequest=1`、`HandlerNotFound=2`）；非 0 不改变线格式状态码（仍是 `StatusOK`），只随应答的 `handler_code` 返回。
 - 客户端未建立会话时 `Get` **快速失败** `ErrNotConnected`（不再阻塞等超时）。
 - 服务端同名多节点时 `Get` 取其中一个（map 遍历顺序，等价随机）；`GetAtIP` 按客户端 IP 过滤。
-- 处理器返回的第一个 `int` 目前只出现在 `ErrRemoteError` 的错误文本中，未作为业务错误码返回（DX-03 计划项）。
-- Get 请求、应答以及 Put/Notice 的大负载都会自动分片与重组；单条消息编码后仍受 `maxMessage` 约束（默认 64 KiB）：超限的请求/应答不会发出——本地发起方通常返回 `ErrMessageTooLarge`，对端收到的是 `badReq` 状态（表现为 `ErrRemoteError`）。Get 本身不做整条重传：分片丢失或重组超时后最终表现为 `ErrTimeout`，需要调用方重试。
+- 直达客户端（DX-07）：`Servers.Set(c, label, data, retry)` / `GetFromClient(c, ...)` 直接针对 `Put` 回调里的 `*ClientInfo` 操作，不必按 name 查在线表；`ClientInfo` 过期/伪造返回 `ErrNotFound`、nil 返回 `ErrInvalidArgument`。详见下文「Set / GetFromClient / Ping」。
+- Get 请求、应答以及 Put/Notice 的大负载都会自动分片与重组；单条消息编码后仍受 `maxMessage` 约束（默认 64 KiB）：超限的请求/应答不会发出——本地发起方通常返回 `ErrMessageTooLarge`，对端收到的是 `badReq` 状态（表现为 `*RemoteError{Status: StatusBadRequest}`）。Get 本身不做整条重传：分片丢失或重组超时后最终表现为 `ErrTimeout`，需要调用方重试。
 
-### 5. 心跳、状态机与重连
+### 5. Set / GetFromClient / Ping（DX-07 直达客户端与 RTT 探测）
+
+- **在 Put 回调里直接回推**：`PutHandleFunc` 拿到的 `*ClientInfo`（`Name` + `Addr`）可直接用于 `Set` / `GetFromClient`，适合同名多节点场景（不必再按 name 从在线表里挑）。两者都要求 `ClientInfo` 仍对应在线会话：`nil` 返回 `ErrInvalidArgument`，已离线/伪造返回 `ErrNotFound`。
+  - `Set(c, label, data, retry)` 等价于只针对该客户端的单目标 `Notice`：返回 `NoticeResult{Total:1, Acked/Failed}`，重试默认取实例配置（也可传 `*NoticeRetry`），单目标未 ACK 时返回 `ErrNoticePartial`。
+  - `GetFromClient(c, label, param)` / `GetFromClientTimeout` / `GetFromClientContext` 的返回语义与 `Get` 一致（`ErrTimeout`、`*RemoteError`、`ctx.Err()`）。
+- **Ping（RTT）**：`Client.Ping()` / `PingTimeout(d)` / `PingContext(ctx)` 发送一个无负载的 `ping`（指令 `0x6`）消息，服务端收到后在 `handlePing` 里立即回 `reply(type=ping, state=ok)`；客户端用 `time.Since(发送时刻)` 计算 RTT。未连接返回 `ErrNotConnected`，等待超时返回 `ErrTimeout`，`PingContext` 可被 `ctx` 取消。默认等待上限为 `WithGetTimeout`（1500 ms），可用 `PingTimeout` 覆盖。RTT 精度受 Go 单调时钟粒度影响（见「已知限制」）。
+
+### 6. 心跳、状态机与重连
 
 客户端显式状态机：`未连接 → 连接中 → 已连接 → 已关闭`（`Connected()` 仅在「已连接」为 true）。
 
@@ -350,7 +394,7 @@ Client                                          Servers
 - 服务端每个 `scanInterval`（默认 2s）扫描会话，超过 `onlineTimeout` 没有任何会话包的节点被剔除；`onlineTimeout` 默认 **12s**（已 ≥ 2×心跳），可配；若配置小于 2×心跳，启动时会自动放大到 2.5×心跳。`scanInterval` 超过 `onlineTimeout/2` 时也会被自动降低。
 - 在线表键为 `name@addr`（`name@ip:port`），同名不同端口的节点独立管理；超时只剔除对应节点。
 
-### 6. 生命周期
+### 7. 生命周期
 
 | 方法 | 行为 |
 | --- | --- |
@@ -409,12 +453,20 @@ Client                                          Servers
 | `NewServers(addr string, port int, opts ...Option) (*Servers, error)` | `addr` 为空按 `0.0.0.0` 处理 |
 | `Start() error` / `Run() error` / `Wait()` / `Stop() error` | 生命周期 |
 | `WaitContext(ctx context.Context) error` / `StopContext(ctx context.Context) error` | 带 `context` 的 `Wait`/`Stop`：`ctx` 取消/到期返回 `ctx.Err()`；`StopContext` 提前返回时停止流程在后台继续完成 |
-| `PutHandleFunc(label string, fn ServersPutFunc) error` | `ServersPutFunc = func(s *Servers, c *ClientInfo, body []byte)` |
-| `GetHandleFunc(label string, fn ServersGetFunc) error` | `ServersGetFunc = func(s *Servers, param []byte) (int, []byte)` |
+| `PutHandleFunc(label string, fn ServersPutFunc) error` | `ServersPutFunc = func(s *Servers, c *ClientInfo, body []byte) error`；重复注册返回 `ErrHandlerExists`；handler 返回非 nil error（或 panic）时服务端回 `StatusHandlerError`，客户端经 `PutResult` 回调观测 |
+| `RemovePutHandleFunc(label string) error` | 注销 Put 处理器；不存在返回 `ErrNotFound` |
+| `GetHandleFunc(label string, fn ServersGetFunc) error` | `ServersGetFunc = func(s *Servers, param []byte) (int, []byte)`；首返回值 `0` 表示成功（`HandlerOK`），非 0 随应答 `handler_code` 返回给调用方（`*RemoteError`） |
+| `RemoveGetHandleFunc(label string) error` | 注销 Get 处理器；不存在返回 `ErrNotFound` |
 | `Get(label, name string, param []byte) ([]byte, error)` | 向指定 name 的一个在线客户端发起 Get |
 | `GetAtIP(label, name, ip string, param []byte) ([]byte, error)` | 按 name + IP 定位客户端 |
 | `GetAtNameTimeOut(timeout time.Duration, label, name string, param []byte) ([]byte, error)` | 指定超时 |
 | `GetAtIPTimeOut(timeout time.Duration, label, name, ip string, param []byte) ([]byte, error)` | 指定超时 |
+| `GetContext(ctx context.Context, label, name string, param []byte) ([]byte, error)` | 带 `context`；`ctx` 取消/到期返回 `ctx.Err()`（DX-02） |
+| `GetAtIPContext(ctx context.Context, label, name, ip string, param []byte) ([]byte, error)` | 带 `context` 的 `GetAtIP` |
+| `GetFromClient(c *ClientInfo, label string, param []byte) ([]byte, error)` | 直接针对 Put 回调里的 `ClientInfo` 发起 Get（DX-07）；过期/伪造的 `ClientInfo` 返回 `ErrNotFound` |
+| `GetFromClientTimeout(c *ClientInfo, timeout time.Duration, label string, param []byte) ([]byte, error)` | 指定超时 |
+| `GetFromClientContext(ctx context.Context, c *ClientInfo, timeout time.Duration, label string, param []byte) ([]byte, error)` | 带 `context` + 指定超时 |
+| `Set(c *ClientInfo, label string, data []byte, retry *NoticeRetry) (NoticeResult, error)` | 直接向该客户端下发通知（单目标 Notice，DX-07） |
 | `Notice(name, label string, data []byte, retry *NoticeRetry) (NoticeResult, error)` | `name` 为空等价于 `"client"` |
 | `NoticeAll(label string, data []byte, retry *NoticeRetry) (NoticeResult, error)` | 面向所有在线节点 |
 | `OnLineTable() map[string]*ClientConnInfo` | 键为 `name@addr` 的只读快照（仅在线节点；`Online` 恒为 true，`DiscardTime` 当前未填充） |
@@ -432,10 +484,19 @@ Client                                          Servers
 | `Start() error` / `Run() error` / `Wait()` / `Stop() error` | 生命周期 |
 | `WaitContext(ctx context.Context) error` / `StopContext(ctx context.Context) error` | 带 `context` 的 `Wait`/`Stop`：`ctx` 取消/到期返回 `ctx.Err()` |
 | `Put(label string, data []byte) error` | 先入积压；未连接时也可入队（返回 nil），超长/积压满/实例已停止才报错 |
+| `PutContext(ctx context.Context, label string, data []byte) error` | 带 `context`（DX-02）：`ctx` 已取消立即返回 `ctx.Err()`、不做入队；入队本身不阻塞，`ctx` 只决定「是否接受本次提交」 |
 | `Get(label string, param []byte) ([]byte, error)` | 默认超时；未连接快速失败 |
 | `GetTimeout(label string, param []byte, timeout time.Duration) ([]byte, error)` | 指定超时 |
-| `GetHandleFunc(label string, fn ClientGetFunc) error` | `ClientGetFunc = func(c *Client, param []byte) (int, []byte)` |
+| `GetContext(ctx context.Context, label string, param []byte) ([]byte, error)` | 带 `context`（DX-02）：`ctx` 取消/到期返回 `ctx.Err()` |
+| `Ping() (time.Duration, error)` | 测到服务端的 RTT（DX-07）；默认等待上限 `WithGetTimeout`（1500 ms） |
+| `PingTimeout(timeout time.Duration) (time.Duration, error)` | 指定等待上限 |
+| `PingContext(ctx context.Context) (time.Duration, error)` | 带 `context` 的 RTT 探测；`ctx` 取消/到期返回 `ctx.Err()` |
+| `GetHandleFunc(label string, fn ClientGetFunc) error` | `ClientGetFunc = func(c *Client, param []byte) (int, []byte)`；首返回值 `0` 表示成功 |
+| `RemoveGetHandleFunc(label string) error` | 注销 Get 处理器；不存在返回 `ErrNotFound` |
 | `NoticeHandleFunc(label string, fn ClientNoticeFunc) error` | `ClientNoticeFunc = func(c *Client, data []byte)` |
+| `RemoveNoticeHandleFunc(label string) error` | 注销 Notice 处理器；不存在返回 `ErrNotFound` |
+| `PutResultHandleFunc(fn ClientPutResultFunc) error` | 注册 Put 结果回调（DX-03）：`ClientPutResultFunc = func(c *Client, result PutResult)`；收到 ACK 时触发（成功也触发）；重复注册返回 `ErrHandlerExists` |
+| `ClearPutResultHandleFunc()` | 注销 Put 结果回调（无返回值） |
 | `Connected() bool` | 会话是否已建立 |
 | `Stats() Stats` | 客户端统计快照 |
 | `LocalAddr() net.Addr` | 本地 socket 地址（`Start` 前为 nil） |
@@ -450,6 +511,11 @@ Client                                          Servers
 | `ClientConnInfo` | `Name`、`Online bool`、`IP`、`Addr`、`LastTime int64`（Unix 秒）、`DiscardTime int64`（预留，当前未赋值） |
 | `NoticeRetry` | `MaxRetry int`、`RetryInterval time.Duration`；`nil` 表示使用实例默认配置 |
 | `NoticeResult` | `Total int`、`Acked []string`、`Failed []string`（元素为 `name@addr`） |
+| `StatusCode` | 应答状态码 `uint8`：`StatusOK`(0)、`StatusAuthFail`(1)、`StatusBadRequest`(2)、`StatusHandlerError`(3)；`String()` 返回 `ok`/`auth_failed`/`bad_request`/`handler_error` |
+| `HandlerCode` | Get 处理器业务码约定（`int`）：`HandlerOK=0`（成功）、`HandlerBadRequest=1`、`HandlerNotFound=2`；其余值由业务自定义 |
+| `RemoteError` | `Status StatusCode`、`HandlerCode int`；`Error()` 给出脱敏描述；`Unwrap()` 指向 `ErrRemoteError`，故 `errors.Is(err, ErrRemoteError)` 恒成立，`errors.As(err, &re)` 可取两个字段 |
+| `PutResult` | `Label string`、`MsgID int64`、`Status StatusCode`、`Err error`（`StatusHandlerError`/`StatusBadRequest` 时给出 `*RemoteError`） |
+| `ClientPutResultFunc` | `func(c *Client, result PutResult)`；在收包 worker 中调用，**不能阻塞** |
 | `Stats` | `PacketsReceived`、`PacketsSent`、`PacketsDropped`、`PacketErrors`、`AuthFailures`、`Replays`、`RateLimited`（均为 `uint64`） |
 | `Logger` | `Debugf/Infof/Warnf/Errorf`；默认 stderr；`NewTextLogger(w)`（info+）、`NewDebugLogger(w)`（debug+）、`NopLogger()` |
 
@@ -465,17 +531,19 @@ Client                                          Servers
 | `ErrPacketTooLarge` | 单个数据报（分片）编码后超过 `maxDatagram` |
 | `ErrMessageTooLarge` | 单条消息编码后超过 `maxMessage`，或分片数超过 `maxFragments`（`Put`/`Get`/`Notice` 等发送路径） |
 | `ErrVersionMismatch` | 收到的数据报版本字段不是 2（接收路径内部判定，计入 `PacketErrors`，不会从公开 API 返回） |
-| `ErrHandlerExists` | 同一实例重复注册相同 label 的处理器 |
-| `ErrNotConnected` | 客户端未建立会话时调用 `Get` |
-| `ErrTimeout` | `Get` 等待应答超时 |
-| `ErrRemoteError` | `Get` 对端返回非 0 状态码 |
-| `ErrNotFound` | 服务端 `Get`/`Notice` 找不到目标节点 |
+| `ErrHandlerExists` | 同一实例重复注册相同 label 的处理器，或重复注册 `PutResultHandleFunc` |
+| `ErrNotConnected` | 客户端未建立会话时调用 `Get` / `Ping` / `GetContext` 等（快速失败） |
+| `ErrTimeout` | `Get` / `GetFromClient` / `Ping` 等待应答超时 |
+| `ErrRemoteError` | `Get`/`GetFromClient` 对端返回非成功状态，或对端 handler 返回非 0 业务码；也是 `*RemoteError.Unwrap()` 的目标，用于 `errors.Is` 判定（字段值用 `errors.As` 取） |
+| `ErrNotFound` | 服务端 `Get`/`Notice`/`Set`/`GetFromClient` 找不到目标节点（含过期/伪造的 `ClientInfo`）；`Remove*` 注销不存在的处理器 |
 | `ErrNoticePartial` | `Notice`/`NoticeAll` 只送达部分目标（明细见 `NoticeResult`） |
 | `ErrClosed` | 实例已停止 / 停止后调用 `Start` / 等待中被停止 |
 | `ErrBacklogFull` / `ErrBacklogClosed` / `ErrPersistence` | `Put` 时积压满（纯内存模式）、积压已关闭、落盘失败 |
 | `ErrRateLimited` | 预留：服务端每 IP 限速丢弃**不对外返回**，仅用于内部统计/测试断言 |
 
 `udp/errors.go` 中还导出了内部/预留哨兵：`ErrMalformedPacket`、`ErrAuthFailed`、`ErrUnknownCommand`、`ErrEmptyPayload`、`ErrNotStarted`、`ErrRateLimited`。正常 API 调用路径不会返回它们，分别用于内部包解析/认证失败分类、限速统计与未来扩展；认证、重放、格式错误、限速丢弃都计入 `Stats()`，不会把底层细节泄露给调用方。
+
+> 注意：`Put` 入队成功即返回 `nil`，服务端是否接受「投递结果」通过 `PutResultHandleFunc` 异步回调给出（`StatusHandlerError`/`StatusBadRequest` 时 `PutResult.Err` 为 `*RemoteError`）；`Put` 的 `error` 只表示本地编码/积压/实例状态问题。
 
 ---
 
@@ -548,10 +616,13 @@ Client                                          Servers
 | 现象 | 可能原因 | 排查方式 |
 | --- | --- | --- |
 | `Connected()` 一直为 false | `connectCode`/`secret` 不一致；端口/防火墙；服务端未启动 | 服务端 `Stats().AuthFailures` 是否增长；客户端成功握手时会打印 info 日志；`Start()` 已立即发起 `Connect`，持续为 false 通常是凭据/网络问题 |
-| `Get` 立即返回 `ErrNotConnected` | 会话尚未建立 | 等待 `Connected()` 为 true；或调小 `WithHeartbeat` |
+| `Get` 立即返回 `ErrNotConnected` | 会话尚未建立（`Ping` 同理） | 等待 `Connected()` 为 true；或调小 `WithHeartbeat` |
 | `Put`/发送返回 `ErrMessageTooLarge` / `ErrPacketTooLarge` | 编码（JSON + base64 + 可选 zlib）后超过 `maxMessage`（默认 64 KiB）、分片数超限，或单个分片超过 `maxDatagram` | 缩短 body；调大 `WithMaxMessage` / `WithMaxDatagram`（双端一致）；单条超过 64 KiB 建议业务层拆分 |
 | 大消息偶发收不到、`Stats().PacketErrors` 增长 | 分片丢失后重组超时（默认 5s）整条被丢弃；或双端分片参数不一致 | 开 debug 日志看「分片重组失败」；`Put`/`Notice` 靠整条重传补齐，`Get` 需调用方重试；确认双端 `maxMessage`/`maxDatagram`/压缩开关一致 |
-| 数据未送达且积压不降 | 服务端未 ACK：label 未注册（客户端会打印「服务端拒绝 Put」并放弃该消息）、连接中断、服务端队列满 | 看服务端 `OnLineTable` 与 `Stats`，开启 debug 日志 |
+| 数据未送达且积压不降 | 服务端未 ACK：label 未注册、handler 返回 error/panic（服务端回 `bad_request`/`handler_error`）、连接中断、服务端队列满 | 看服务端 `OnLineTable` 与 `Stats`；在客户端注册 `PutResultHandleFunc` 观察被拒消息（`Err` 为 `*RemoteError`）；开启 debug 日志 |
+| `Put` 被拒绝但 `Put` 调用本身返回 `nil` | 服务端是否接受是异步结果；`Put` 的 `error` 只覆盖本地编码/积压/实例状态 | 用 `PutResultHandleFunc` 看 `PutResult.Status`：`StatusHandlerError`（handler 返回 error/panic）、`StatusBadRequest`（label 未注册/格式错误） |
+| `Get`/`GetFromClient` 返回 `*RemoteError` | 对端返回非 `StatusOK`，或 handler 返回非 0 业务码 | `var re *udp.RemoteError; errors.As(err, &re)` 看 `re.Status`/`re.HandlerCode`；`HandlerBadRequest`/`HandlerNotFound` 为预定义值，其余为业务自定义；同时检查返回数据是否可用 |
+| `Ping` 返回 `0` 或 `ErrTimeout` | RTT 低于时钟粒度时为 `0`；`ErrTimeout` 表示 `reply` 未在等待上限内收到 | 换更大的 `PingTimeout`；结合服务端 `OnLineTable`/丢包排查；`0` 只表示「往返快于计时粒度」，不是错误 |
 | 服务端 `Get` 返回 `ErrTimeout` | 客户端不在线、客户端未注册对应 Get 处理器、大应答分片丢失/重组超时 | 检查在线表与客户端 debug 日志；必要时调用方重试；确认 `maxMessage` 足够容纳应答 |
 | `Notice` 返回 `ErrNoticePartial` | 部分节点在重试上限内未 ACK（离线、丢包或大消息分片未凑齐） | 查看 `NoticeResult.Failed` 中的 `name@addr`；必要时调大重试次数/重组超时 |
 | `Replays` 持续增长 | 网络重复包/攻击，或抓包重放 | 检查网络；少量增长通常来自重复数据报 |
@@ -575,14 +646,16 @@ Client                                          Servers
 8. **服务端选项不做端别校验**：`WithBacklogDir`、`WithReconnectBackoff` 等纯客户端选项传给 `Servers` 会被忽略而不报错（`applyOptions` 目前不区分端别）。
 9. **积压运行期只追加**：内存满触发落盘后，已落盘但未确认的记录要等下一次重连/重启时重新载入补发；文件只在 `Stop()` 时 compact 回收已确认记录。
 10. **积压文件名由客户端名称决定**（`name.udb`）：同一目录下多个同名客户端会共用同一文件，请让同名客户端使用不同目录或不同名称。
-11. **`Get` 处理器返回的 `int` 未作为业务错误码透出**：非 0 只会让调用方拿到 `ErrRemoteError`，具体值仅在错误文本中（DX-03 计划项）。
-12. **`_examples/` 已过期**：仍是 v0.0.3 API，不能编译运行，将在 v0.3 重写并由 CI 校验；当前不要参考。
-13. **TCP 未实现**：[tcp/](./tcp) 目前仅有版本文件，README 不再承诺「规划中」的 TCP 能力，是否保留目录待 v0.4 决策。
-14. **未实现的能力**（PLAN 中列出的后续版本项）：顺序语义、事件 Hook、其余 API 的 `Context` 化、Prometheus/expvar 指标示例等。
-15. **限速默认关闭且按 IP 粒度**：不配置 `WithRateLimit` 时不限速；启用后每个来源 IP 一个令牌桶，**没有**按客户端名称的独立限速；NAT/代理后多个客户端共享同一个桶可能互相影响。桶空闲回收默认 `5m`，key 表硬上限 4096（按最久未访问淘汰）。
-16. **ACL 是静态配置**：IP/名称黑白名单只在 `NewServers` 构造时解析，运行期不能增删条目（修改需重建实例）；非法条目令构造失败；名称是精确匹配，不支持通配/前缀。
-17. **密钥轮换需双端配合**：`Servers.RotateSecret` 的旧密钥只在 `grace` 内可用于握手，grace 过后旧客户端无法再握手（只能改配置重连）；已建立会话不受轮换影响，按 `onlineTimeout` 自然过期。`Client.RotateSecret` 会立即断线重连，期间 `Get` 返回 `ErrNotConnected`、`Put` 仍先入积压并重连后补发。
-18. **握手防放大是固定阈值**：服务端丢弃长度超过请求 4 倍的连接应答（正常约 1~2 倍），阈值不按链路/流量自适应；异常压缩比或极端配置下可能误伤，需要时确认双端 `WithCompression`/分片参数一致，并从服务端 `PacketErrors` 观察。
+11. **handler 非 0 业务码由业务约定**：`Get` 处理器（`ServersGetFunc`/`ClientGetFunc`）首返回值约定 `0`=成功（`HandlerOK`）；非 0 时线格式状态仍是 `StatusOK`，调用方拿到数据的同时收到 `*RemoteError{Status: StatusOK, HandlerCode: 码}`。预定义 `HandlerBadRequest=1`/`HandlerNotFound=2` 只是建议值，业务可自定义；服务端不会因非 0 主动判定失败。
+12. **`PutResult` 回调在收包 worker 中执行，不能阻塞**：回调里做耗时操作会拖慢该实例的收包/ACK 处理，应尽快返回或转投自己的队列。同一条 Put 的结果回调**至多一次**（重复 ACK/分片重传的补 ACK 会被去重）；成功与被拒（`StatusBadRequest`/`StatusHandlerError`）都会触发，`StatusAuthFail` 走重连且不触发。回调 panic 会被 recover 并计入 `PacketErrors`。
+13. **Ping RTT 依赖 Go 单调时钟**：`Ping` 用 `time.Since` 计算往返时延，时钟粒度粗或本机超低延迟时可能返回 `0`（见 [udp/dx_test.go](./udp/dx_test.go) 用例日志），只适合判断链路量级，不要当作精确基准。
+14. **`Notice`/`NoticeAll` 尚未 `Context` 化**：它们是同步调用、用 `*NoticeRetry` 控制重试，无法用 `ctx` 提前取消；本次 `Context` 化覆盖 `Put`/`Get`/`Ping`、`Wait`/`Stop` 以及服务端 `Get`/`GetAtIP`/`GetFromClient`。
+15. **TCP 未实现**：[tcp/](./tcp) 目前仅有版本文件，README 不再承诺「规划中」的 TCP 能力，是否保留目录待 v0.4 决策。
+16. **未实现的能力**（PLAN 中列出的后续版本项）：顺序语义、事件 Hook、Prometheus/expvar 指标示例等。
+17. **限速默认关闭且按 IP 粒度**：不配置 `WithRateLimit` 时不限速；启用后每个来源 IP 一个令牌桶，**没有**按客户端名称的独立限速；NAT/代理后多个客户端共享同一个桶可能互相影响。桶空闲回收默认 `5m`，key 表硬上限 4096（按最久未访问淘汰）。
+18. **ACL 是静态配置**：IP/名称黑白名单只在 `NewServers` 构造时解析，运行期不能增删条目（修改需重建实例）；非法条目令构造失败；名称是精确匹配，不支持通配/前缀。
+19. **密钥轮换需双端配合**：`Servers.RotateSecret` 的旧密钥只在 `grace` 内可用于握手，grace 过后旧客户端无法再握手（只能改配置重连）；已建立会话不受轮换影响，按 `onlineTimeout` 自然过期。`Client.RotateSecret` 会立即断线重连，期间 `Get` 返回 `ErrNotConnected`、`Put` 仍先入积压并重连后补发。
+20. **握手防放大是固定阈值**：服务端丢弃长度超过请求 4 倍的连接应答（正常约 1~2 倍），阈值不按链路/流量自适应；异常压缩比或极端配置下可能误伤，需要时确认双端 `WithCompression`/分片参数一致，并从服务端 `PacketErrors` 观察。
 
 ---
 
@@ -601,6 +674,14 @@ Client                                          Servers
 | `Get` 未连接行为 | 阻塞到超时 | 立即返回 `ErrNotConnected` |
 | `Get` 超时参数 | `int` 毫秒 | `time.Duration`；默认超时 1000 ms → **1500 ms** |
 | 处理器注册 | `PutHandleFunc` / `GetHandleFunc` / `NoticeHandleFunc` 无返回值，重复注册覆盖或 panic | 返回 `error`；重复注册 `ErrHandlerExists`；handler panic 被恢复并计错 |
+| `ServersPutFunc` 返回值 | `func(s, c, body)` 无返回值，服务端一律回 `state=0` | `func(s *Servers, c *ClientInfo, body []byte) error`；handler 返回 error 或 panic → 回 `StatusHandlerError`，客户端放弃该消息并经 `PutResult` 回调观测 |
+| 处理器注销 | 无 | `Servers.RemovePutHandleFunc` / `RemoveGetHandleFunc`、`Client.RemoveGetHandleFunc` / `RemoveNoticeHandleFunc`；不存在返回 `ErrNotFound` |
+| `Context` API | 无（`Put`/`Get` 无法取消） | `Client.PutContext` / `GetContext` / `PingContext`、`Servers.GetContext` / `GetAtIPContext` / `GetFromClientContext`；`ctx` 取消/到期返回 `ctx.Err()` |
+| Put 结果观测 | 无（服务端拒绝不可见） | `Client.PutResultHandleFunc`（`ClientPutResultFunc`，参数 `PutResult{Label,MsgID,Status,Err}`，成功/被拒都回调）+ `ClearPutResultHandleFunc` |
+| 直达客户端 | 只能按 name/IP `Get`/`Notice` | `Servers.Set(ClientInfo, ...)` / `GetFromClient*`：在 Put 回调里直接回推；过期/伪造 `ClientInfo` 返回 `ErrNotFound` |
+| 状态码与业务码 | 状态码未导出；Get 的 `int` 只在错误文本中出现 | 导出 `StatusCode`（ok/auth_failed/bad_request/handler_error）、`HandlerCode`（0=成功）与 `RemoteError{Status,HandlerCode}`；`errors.Is(err, ErrRemoteError)` 与 `errors.As(err, &re)` 均可判定 |
+| RTT 探测 | 无 | `Client.Ping` / `PingTimeout` / `PingContext`；新增线指令 `ping=0x6`（空包，服务端立即回 `reply`），默认等待 `WithGetTimeout` |
+| 示例 | 旧示例为每个示例各自独立的 module（v0.0.3 API，已不可编译） | 单个 `_examples/go.mod`（`require udp v0.0.0` + `replace ../udp`）：`basic/{server,client}`、`notice/{server,client}`、`security/{server,client}`、`embed`；运行命令见「运行说明」，CI 校验 build/vet/gofmt |
 | `Notice` / `NoticeAll` | `Notice` 返回 `(string, error)`，`NoticeAll` 无返回值；`SetNoticeRetry(max int, timer int)` | 返回 `(NoticeResult, error)`；重试用 `WithNoticeRetry` 或 `NoticeRetry{MaxRetry, RetryInterval}`；逐目标 ACK、部分成功明细 |
 | 积压 | 包级全局 `sync.Map`；超过 10000 条自动落盘；退出落盘；启动扫描当前目录 `*.udb` | 实例级队列；**必须显式配置 `WithBacklogDir` 才会落盘**；文件固定为 `name.udb`；记录带长度与 CRC32；启动只读自己的文件 |
 | 积压相关 API | `SendBacklog()` / `BacklogLoad()` 等导出函数 | 已移除；补发自动进行（独立补发循环在线重传 + 重连/重启加载） |
@@ -621,9 +702,9 @@ Client                                          Servers
 | 默认通知重试 | 10 次 / 100 ms | 3 次 / 200 ms |
 | 默认 Get 超时 | 1000 ms | 1500 ms |
 
-迁移步骤建议：① 先升级服务端并同时升级所有客户端（或灰度期间双端口并行部署两套实例）；② 把所有 `SetServersConf`/`SetClientConf` 改为 `Option`；③ 去掉对 `Run()` 阻塞与信号的依赖，改由宿主调用 `Start`/`Stop`；④ 检查所有 `Put`/`Get`/处理器注册的返回值并处理 `error`；⑤ 需要断线补发的客户端显式配置 `WithBacklogDir`，并按「客户端名称唯一 + 目录隔离」规划文件名；⑥ 更新 `connectCode` / `secret` 为真实凭据（`secret` ≥ 16 字节；不要依赖默认凭据，否则构造返回 `ErrInsecureDefaults`）；⑦ 对外网/多租户场景评估启用 `WithRateLimit` 与 IP/名称 ACL，并为 `RotateSecret` 规划轮换宽限期。
+迁移步骤建议：① 先升级服务端并同时升级所有客户端（或灰度期间双端口并行部署两套实例）；② 把所有 `SetServersConf`/`SetClientConf` 改为 `Option`；③ 去掉对 `Run()` 阻塞与信号的依赖，改由宿主调用 `Start`/`Stop`；④ 检查所有 `Put`/`Get`/处理器注册的返回值并处理 `error`；⑤ 需要断线补发的客户端显式配置 `WithBacklogDir`，并按「客户端名称唯一 + 目录隔离」规划文件名；⑥ 更新 `connectCode` / `secret` 为真实凭据（`secret` ≥ 16 字节；不要依赖默认凭据，否则构造返回 `ErrInsecureDefaults`）；⑦ 对外网/多租户场景评估启用 `WithRateLimit` 与 IP/名称 ACL，并为 `RotateSecret` 规划轮换宽限期；⑧ 按需接入 §4.3 新 API（`Context` 版本、`Ping`、`PutResult` 回调、`Set`/`GetFromClient`、`Remove*`），并让所有 `ServersPutFunc` handler 显式返回 `nil`/`error`；旧示例模块结构（每个示例各自独立 module、v0.0.3 API）已删除，参考 `_examples/` 新结构。
 
-> 本版同时包含原计划 v0.2 的 REL-05/REL-06（线格式 v2 + 消息分片重组），因此任何按旧方案（短明文头）构建的中间版本也**无法互通**：双端必须一起升级到本版，没有兼容开关。
+> 本版同时包含原计划 v0.2 的 REL-05/REL-06（线格式 v2 + 消息分片重组）与 §4.3 易用性与 API（DX-02/03/06/07），因此任何按旧方案（短明文头）构建的中间版本也**无法互通**：双端必须一起升级到本版，没有兼容开关。
 
 ---
 
@@ -634,13 +715,13 @@ Client                                          Servers
 | v0.0.1 | UDP 协议基础实现、示例 |
 | v0.0.2 | 打包发布、`Put` 回调增加 `ClientInfo` |
 | v0.0.3 | 旧稳定版：明文签名头、DES-ECB、包级全局状态（本次重构的基线） |
-| **v0.1.0（当前代码）** | **「可信」重构**：AEAD 线格式 v2（30 B 包头，msgID/分片字段在包头）、会话盐握手、防重放、消息分片与重组（原计划 v0.2 的 REL-05/REL-06 提前并入）、实例隔离、`Start/Wait/Stop` 生命周期（含 `WaitContext`/`StopContext`）、错误返回、实例级积压与持久化（独立补发循环）、msgID 去重、逐目标 ACK 的 Notice、§4.2 安全加固（SEC-01~09：默认凭据拒绝、挑战-应答双向认证、每 IP 限速与握手防放大、IP/名称 ACL、密钥/连接码轮换）、`Option` 配置、Logger 注入、`Stats`/在线表。`udp/version.go` 返回 `v0.1.0` |
+| **v0.1.0（当前代码）** | **「可信」重构**：AEAD 线格式 v2（30 B 包头，msgID/分片字段在包头）、会话盐握手、防重放、消息分片与重组（原计划 v0.2 的 REL-05/REL-06 提前并入）、实例隔离、`Start/Wait/Stop` 生命周期（含 `WaitContext`/`StopContext`）、错误返回、实例级积压与持久化（独立补发循环）、msgID 去重、逐目标 ACK 的 Notice、§4.2 安全加固（SEC-01~09：默认凭据拒绝、挑战-应答双向认证、每 IP 限速与握手防放大、IP/名称 ACL、密钥/连接码轮换）、§4.3 易用性与 API（DX-02/03/06/07：`Context` 化、handler 错误语义与可注销、`StatusCode`/`HandlerCode`/`RemoteError`、`PutResult` 回调、`Set`/`GetFromClient`/`Ping`、示例重写）、`Option` 配置、Logger 注入、`Stats`/在线表。`udp/version.go` 返回 `v0.1.0` |
 
 > 子模块尚未打 `udp/v0.1.0` 之类的 tag（仓库现有 tag 为 `v0.0.1`–`v0.0.3`），tag 策略见 [PLAN.md](./PLAN.md) ENG-05。
 >
 > REL-05/REL-06 原为 v0.2 计划内容，已随 v0.1.0 一并交付；因此 v0.1.0 的线格式是带分片字段的 v2，而不是早期设计中的短明文头版本。
 
-后续规划（详见 [PLAN.md](./PLAN.md) §6）：v0.2「实用可靠」的顺序语义等（自动分片/重组已提前在 v0.1.0 交付）；v0.3「好用」API 收口、示例重写（届时 `_examples/` 恢复可用）；v0.4「规模」性能与长期稳定性；v1.0 API 冻结。TCP 的实现/移除待 v0.4 决策。
+后续规划（详见 [PLAN.md](./PLAN.md) §6）：v0.2「实用可靠」的顺序语义等（自动分片/重组已提前在 v0.1.0 交付）；v0.3「好用」API 收口（示例已在本次 §4.3 DX 项中重写为可编译的单 module，并纳入 CI）；v0.4「规模」性能与长期稳定性；v1.0 API 冻结。TCP 的实现/移除待 v0.4 决策。
 
 ---
 
@@ -652,21 +733,21 @@ beacon-tower/
 │   ├── config.go              # Option、默认值（含分片/重组参数）与启动期自动修正
 │   ├── errors.go              # 对外可判定的错误哨兵
 │   ├── log.go                 # Logger 接口与默认实现
-│   ├── types.go               # ClientInfo / ClientConnInfo / NoticeResult / Stats 等公共类型
-│   ├── commandCode.go         # 指令码、30B 包头布局与尺寸常量
+│   ├── types.go               # 公共类型：ClientInfo / ClientConnInfo / NoticeResult / RemoteError / PutResult / Stats 等
+│   ├── commandCode.go         # 指令码（含 ping=0x6）、StatusCode/HandlerCode、30B 包头布局与尺寸常量
 │   ├── wire.go                # 30B 包头编解码、KDF、AES-256-GCM、重放窗口
 │   ├── protocol.go            # 消息负载编解码（JSON + zlib）与分片切分
 │   ├── assembler.go           # 按 msgID 的分片重组器（超时/并发组数/内存上限）
 │   ├── id.go                  # 雪花 ID 生成器（实例级）
-│   ├── client.go              # 客户端：状态机、心跳/重连、Put/Get/Notice
-│   ├── servers.go             # 服务端：worker pool、会话表、去重、Notice/Get
+│   ├── client.go              # 客户端：状态机、心跳/重连、Put/Get/Notice、Context API、Ping、PutResult 回调
+│   ├── servers.go             # 服务端：worker pool、会话表、去重、Notice/Get、Set/GetFromClient
 │   ├── netguard.go            # IP/名称黑白名单（ACL）与每 IP 令牌桶限速
 │   ├── backlog.go             # 实例级积压与 name.udb 持久化
 │   ├── version.go
 │   ├── internal/testproxy/    # 仅测试用的弱网 UDP 代理
-│   └── *_test.go              # 单元/集成/fuzz/benchmark
+│   └── *_test.go              # 单元/集成/fuzz/benchmark（含 DX-02/03/07 的 dx_test.go）
 ├── tcp/                       # 仅 version.go，TCP 尚未实现
-├── _examples/                 # v0.0.3 旧 API，已过期（v0.3 重写）
+├── _examples/                 # 可编译示例（单 module：basic/notice/security/embed）
 ├── docs/bench-baseline.md     # v0.1 基线与缺陷修复验证（含 v0.0.3 对比数据）
 ├── PLAN.md                    # 需求、审计（C1–C15）与迭代计划
 ├── TODOLIST.md                # 历史待办（部分已被 PLAN 取代）
@@ -683,7 +764,7 @@ go test ./... -count=1 -timeout 300s
 go test -bench . -benchmem -run '^$' ./...
 ```
 
-弱网/重连/去重场景的集成用例在 [udp/integration_test.go](./udp/integration_test.go)，线格式/重放窗口用例在 [udp/wire_test.go](./udp/wire_test.go)，积压恢复用例在 [udp/backlog_test.go](./udp/backlog_test.go)，分片端到端与重组器用例分别在 [udp/fragmentation_test.go](./udp/fragmentation_test.go)、[udp/assembler_test.go](./udp/assembler_test.go)，ACL/限速用例在 [udp/netguard_test.go](./udp/netguard_test.go)，SEC-01~09 安全用例在 [udp/security_test.go](./udp/security_test.go)。当前 v0.1 的性能基线、覆盖率与缺陷修复验证见 [docs/bench-baseline.md](./docs/bench-baseline.md)（含 v0.0.3 对比数据）。
+弱网/重连/去重场景的集成用例在 [udp/integration_test.go](./udp/integration_test.go)，线格式/重放窗口用例在 [udp/wire_test.go](./udp/wire_test.go)，积压恢复用例在 [udp/backlog_test.go](./udp/backlog_test.go)，分片端到端与重组器用例分别在 [udp/fragmentation_test.go](./udp/fragmentation_test.go)、[udp/assembler_test.go](./udp/assembler_test.go)，ACL/限速用例在 [udp/netguard_test.go](./udp/netguard_test.go)，SEC-01~09 安全用例在 [udp/security_test.go](./udp/security_test.go)，§4.3 易用性 API（`Context`/handler 错误语义/`PutResult`/`Set`/`GetFromClient`/`Ping`）用例在 [udp/dx_test.go](./udp/dx_test.go)。当前 v0.1 的性能基线、覆盖率与缺陷修复验证见 [docs/bench-baseline.md](./docs/bench-baseline.md)（含 v0.0.3 对比数据）。
 
 ## License
 

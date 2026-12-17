@@ -67,6 +67,14 @@ type Client struct {
 	getsMu sync.Mutex
 	gets   map[uint64]*clientGetPending
 
+	pingsMu sync.Mutex
+	pings   map[uint64]*clientPingPending
+
+	// putResultFn 在收到 Put ACK 后回调（DX-03），可为 nil。
+	putResultFn ClientPutResultFunc
+	// putAcks 用于保证同一条 Put 的结果回调至多一次（重复 ACK 去重）。
+	putAcks *dedupSet
+
 	lifeMu   sync.Mutex
 	started  bool
 	stopOnce sync.Once
@@ -90,6 +98,11 @@ type clientSession struct {
 
 type clientGetPending struct {
 	ch chan serverGetResult
+}
+
+type clientPingPending struct {
+	ch   chan time.Duration
+	sent time.Time
 }
 
 // NewClient 构造客户端；不建立网络连接，Start 时才 Dial 并发起握手（PLAN.md C4）。
@@ -148,7 +161,9 @@ func NewClient(host string, opts ...Option) (*Client, error) {
 		backlog:       bl,
 		asm:           newAssembler(asmCfg),
 		seen:          newDedupSet(dedupWindowSize),
+		putAcks:       newDedupSet(dedupWindowSize),
 		gets:          make(map[uint64]*clientGetPending),
+		pings:         make(map[uint64]*clientPingPending),
 		stopCh:        make(chan struct{}),
 
 		secret:             cfg.secret,
@@ -519,6 +534,18 @@ func (c *Client) handleReply(msgID uint64, data []byte) {
 		default:
 			c.ctr.addDropped()
 		}
+	case commandPing:
+		c.pingsMu.Lock()
+		pending := c.pings[msgID]
+		c.pingsMu.Unlock()
+		if pending == nil {
+			return
+		}
+		select {
+		case pending.ch <- time.Since(pending.sent):
+		default:
+			c.ctr.addDropped()
+		}
 	default:
 		c.ctr.addError()
 	}
@@ -526,21 +553,60 @@ func (c *Client) handleReply(msgID uint64, data []byte) {
 
 func (c *Client) onPutAck(msgID uint64, state uint8) {
 	id := int64(msgID)
+	// 重复 ACK（分片重传后的补 ACK）只清理积压，不再回调结果。
+	if c.putAcks.mark(id) {
+		c.backlog.del(id)
+		c.mu.Lock()
+		delete(c.lastSent, id)
+		c.mu.Unlock()
+		return
+	}
+	item, hasItem := c.backlog.item(id)
 	c.mu.Lock()
 	delete(c.lastSent, id)
 	c.mu.Unlock()
 
-	switch state {
-	case stateCodeOK:
+	status := StatusCode(state)
+	switch status {
+	case StatusOK:
 		c.backlog.del(id)
-	case stateCodeBadReq:
-		// 服务端明确拒绝（如 label 未注册）：放弃该消息，避免积压无限重试。
+	case StatusAuthFail:
+		c.markDisconnected("PUT 应答认证失败")
+		return
+	default:
+		// 服务端明确拒绝（label 未注册 / handler 返回 error / 请求非法）：放弃该消息，避免无限重试。
 		c.backlog.del(id)
 		c.ctr.addError()
-		c.log.Errorf("服务端拒绝 Put（msgID=%d, state=%d），已放弃该消息", msgID, state)
-	default:
-		c.markDisconnected("PUT 应答认证失败")
+		c.log.Errorf("服务端拒绝 Put（msgID=%d, status=%s），已放弃该消息", msgID, status)
 	}
+	// 只有仍在积压条目里的消息才回调：重复 ACK（分片重复补 ACK）不会触发多次回调。
+	if !hasItem {
+		return
+	}
+	var resultErr error
+	if status != StatusOK {
+		resultErr = &RemoteError{Status: status}
+	}
+	c.invokePutResult(item, status, resultErr)
+}
+
+func (c *Client) invokePutResult(item backlogItem, status StatusCode, err error) {
+	c.handleMu.RLock()
+	fn := c.putResultFn
+	c.handleMu.RUnlock()
+	if fn == nil {
+		return
+	}
+	result := PutResult{Label: item.Label, MsgID: item.ID, Status: status, Err: err}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				c.ctr.addError()
+				c.log.Errorf("put result handler panic: %v", r)
+			}
+		}()
+		fn(c, result)
+	}()
 }
 
 func (c *Client) handleGetRequest(sess *clientSession, msgID uint64, data []byte) {
@@ -938,6 +1004,17 @@ func (c *Client) Put(label string, data []byte) error {
 	return nil
 }
 
+// PutContext 是带 context 的 Put（DX-02）：ctx 已取消时立即返回 ctx.Err()，不做任何入队。
+// 入队是本地动作、不阻塞；因此 ctx 只决定「是否接受这次提交」。
+func (c *Client) PutContext(ctx context.Context, label string, data []byte) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return c.Put(label, data)
+}
+
 func (c *Client) checkMessageSize(payload []byte) error {
 	if len(payload) > c.cfg.maxMessage {
 		return fmt.Errorf("%w: 编码后 %d 字节超过 maxMessage=%d（可分片，但消息本身有上限）",
@@ -958,8 +1035,23 @@ func (c *Client) Get(label string, param []byte) ([]byte, error) {
 
 // GetTimeout 指定超时地向服务端发起请求；大参数/大应答会自动分片与重组。
 func (c *Client) GetTimeout(label string, param []byte, timeout time.Duration) ([]byte, error) {
+	return c.getWithContext(context.Background(), label, param, timeout)
+}
+
+// GetContext 带 context 地向服务端发起请求（DX-02）：ctx 取消/超时返回 ctx.Err()。
+func (c *Client) GetContext(ctx context.Context, label string, param []byte) ([]byte, error) {
+	return c.getWithContext(ctx, label, param, c.cfg.getTimeout)
+}
+
+func (c *Client) getWithContext(ctx context.Context, label string, param []byte, timeout time.Duration) ([]byte, error) {
 	if label == "" {
 		return nil, fmt.Errorf("%w: get label 不能为空", ErrInvalidArgument)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if !c.Connected() {
 		return nil, fmt.Errorf("%w: 尚未与服务端建立会话", ErrNotConnected)
@@ -1005,13 +1097,85 @@ func (c *Client) GetTimeout(label string, param []byte, timeout time.Duration) (
 	select {
 	case r := <-pending.ch:
 		if r.stateCode != stateCodeOK {
-			return nil, fmt.Errorf("%w: state=%d handlerCode=%d", ErrRemoteError, r.stateCode, r.handlerCode)
+			return nil, &RemoteError{Status: StatusCode(r.stateCode), HandlerCode: r.handlerCode}
+		}
+		if r.handlerCode != HandlerOK {
+			return r.data, &RemoteError{Status: StatusOK, HandlerCode: r.handlerCode}
 		}
 		return r.data, nil
 	case <-timer.C:
 		return nil, fmt.Errorf("%w: Get label=%q", ErrTimeout, label)
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	case <-c.stopCh:
 		return nil, ErrClosed
+	}
+}
+
+// Ping 测量到服务端的 RTT（DX-07）：发送一个空 Ping 包并等待服务端立即回包。
+func (c *Client) Ping() (time.Duration, error) {
+	return c.PingTimeout(c.cfg.getTimeout)
+}
+
+// PingTimeout 指定超时地测量 RTT。
+func (c *Client) PingTimeout(timeout time.Duration) (time.Duration, error) {
+	return c.pingWithContext(context.Background(), timeout)
+}
+
+// PingContext 带 context 地测量 RTT（ctx 取消/超时返回 ctx.Err()）。
+func (c *Client) PingContext(ctx context.Context) (time.Duration, error) {
+	return c.pingWithContext(ctx, c.cfg.getTimeout)
+}
+
+func (c *Client) pingWithContext(ctx context.Context, timeout time.Duration) (time.Duration, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if !c.Connected() {
+		return 0, fmt.Errorf("%w: 尚未与服务端建立会话", ErrNotConnected)
+	}
+	if timeout <= 0 {
+		timeout = c.cfg.getTimeout
+	}
+
+	c.mu.RLock()
+	sess := c.session
+	c.mu.RUnlock()
+	if sess == nil {
+		return 0, fmt.Errorf("%w: 会话不可用", ErrNotConnected)
+	}
+
+	msgID := uint64(c.ids.nextID())
+	pending := &clientPingPending{ch: make(chan time.Duration, 1), sent: time.Now()}
+	c.pingsMu.Lock()
+	c.pings[msgID] = pending
+	c.pingsMu.Unlock()
+	defer func() {
+		c.pingsMu.Lock()
+		delete(c.pings, msgID)
+		c.pingsMu.Unlock()
+	}()
+
+	if err := c.writeMessage(sess, commandPing, msgID, nil); err != nil {
+		c.ctr.addError()
+		c.markDisconnected("PING 发送失败")
+		return 0, fmt.Errorf("beacon-tower: 发送 Ping 失败: %w", err)
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case rtt := <-pending.ch:
+		return rtt, nil
+	case <-timer.C:
+		return 0, fmt.Errorf("%w: Ping", ErrTimeout)
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-c.stopCh:
+		return 0, ErrClosed
 	}
 }
 
@@ -1041,4 +1205,48 @@ func (c *Client) NoticeHandleFunc(label string, fn ClientNoticeFunc) error {
 	}
 	c.noticeHandles[label] = fn
 	return nil
+}
+
+// RemoveGetHandleFunc 注销 Get 处理器（DX-03）；不存在返回 ErrNotFound。
+func (c *Client) RemoveGetHandleFunc(label string) error {
+	c.handleMu.Lock()
+	defer c.handleMu.Unlock()
+	if _, ok := c.getHandles[label]; !ok {
+		return fmt.Errorf("%w: get label %q", ErrNotFound, label)
+	}
+	delete(c.getHandles, label)
+	return nil
+}
+
+// RemoveNoticeHandleFunc 注销 Notice 处理器；不存在返回 ErrNotFound。
+func (c *Client) RemoveNoticeHandleFunc(label string) error {
+	c.handleMu.Lock()
+	defer c.handleMu.Unlock()
+	if _, ok := c.noticeHandles[label]; !ok {
+		return fmt.Errorf("%w: notice label %q", ErrNotFound, label)
+	}
+	delete(c.noticeHandles, label)
+	return nil
+}
+
+// PutResultHandleFunc 注册 Put 结果回调（DX-03）：每条 Put 收到 ACK 后回调一次，
+// 可区分成功 / 服务端拒绝 / handler 返回 error。重复注册返回 ErrHandlerExists。
+func (c *Client) PutResultHandleFunc(fn ClientPutResultFunc) error {
+	if fn == nil {
+		return fmt.Errorf("%w: put result handler 不能为 nil", ErrInvalidArgument)
+	}
+	c.handleMu.Lock()
+	defer c.handleMu.Unlock()
+	if c.putResultFn != nil {
+		return fmt.Errorf("%w: put result handler", ErrHandlerExists)
+	}
+	c.putResultFn = fn
+	return nil
+}
+
+// ClearPutResultHandleFunc 注销 Put 结果回调。
+func (c *Client) ClearPutResultHandleFunc() {
+	c.handleMu.Lock()
+	c.putResultFn = nil
+	c.handleMu.Unlock()
 }

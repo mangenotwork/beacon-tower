@@ -28,11 +28,12 @@ func TestIntegrationLargePutFragmented(t *testing.T) {
 	body := randomBody(t, largeBodySize)
 	gotCh := make(chan []byte, 1)
 	s := startTestServers(t, shortServerOpts()...)
-	if err := s.PutHandleFunc("put", func(_ *Servers, _ *ClientInfo, b []byte) {
+	if err := s.PutHandleFunc("put", func(_ *Servers, _ *ClientInfo, b []byte) error {
 		select {
 		case gotCh <- append([]byte(nil), b...):
 		default:
 		}
+		return nil
 	}); err != nil {
 		t.Fatalf("注册 put: %v", err)
 	}
@@ -116,8 +117,9 @@ func TestIntegrationFragmentLossRecovery(t *testing.T) {
 	body := randomBody(t, 20<<10) // 编码后约 27KB，约 24 个分片
 	var putN int64
 	s := startTestServers(t, shortServerOpts()...)
-	if err := s.PutHandleFunc("put", func(_ *Servers, _ *ClientInfo, _ []byte) {
+	if err := s.PutHandleFunc("put", func(_ *Servers, _ *ClientInfo, _ []byte) error {
 		atomic.AddInt64(&putN, 1)
+		return nil
 	}); err != nil {
 		t.Fatalf("注册 put: %v", err)
 	}

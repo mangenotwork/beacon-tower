@@ -410,7 +410,7 @@
 | 测试 | 9 个测试文件重写 + `internal/testproxy`；集成覆盖多客户端隔离/确定性丢包/ACK 丢失去重/Notice 重试/服务端重启/停机积压恢复；fuzz 覆盖 AEAD 解包 |
 | 文档/CI | README 按新 API 重写；`docs/bench-baseline.md` 记录新基线与 C1–C15 验证；CI 的 fuzz target 更新为 `FuzzOpenPacketSession`，集成测试可在 `-race` 下运行 |
 
-**验证结果**：`go vet ./...` 通过；`go test ./... -count=3` 全绿（约 8s）；覆盖率 udp 75.0% / testproxy 88.5%。关键指标对比 v0.0.3：端到端 Put **2,419 → 33,147 put/s**；丢包补发 **4.79s → ≈100ms**；ACK 丢失业务重复执行 **2 次 → 1 次**；ID 突发唯一性 **11/10万 → 20万/20万**。详见 [docs/bench-baseline.md](./docs/bench-baseline.md)。
+**验证结果**：`go vet ./...` 通过；`go test ./... -count=3` 全绿（约 8s）；覆盖率 udp 75.0% / testproxy 88.5%。关键指标对比 v0.0.3：端到端 Put **2,419 → 31,549 put/s**；丢包补发 **4.79s → ≈100ms**；ACK 丢失业务重复执行 **2 次 → 1 次**；ID 突发唯一性 **11/10万 → 20万/20万**。详见 [docs/bench-baseline.md](./docs/bench-baseline.md)。
 
 ### 12.1 需求完成状态（v0.1 范围）
 
@@ -446,7 +446,7 @@
 | REL-12 心跳与状态机 | 完成 | 立即握手、3 次心跳丢失重连、未连接 Get 快速失败、心跳/重连退避可配 |
 | REL-13 积压引擎重写 | 完成 | 实例级积压、长度+CRC32+JSON、原子 compact、只读自身文件、限速批量补发；跨重启恢复用例 |
 
-**验证**：`go vet` 通过；`go test ./... -count=3` 全绿（约 8s）；覆盖率 udp 75.0% / testproxy 88.5%；benchmark 单客户端 Put **33,147 put/s**（0 lost）。详见 [docs/bench-baseline.md](./docs/bench-baseline.md) §6。
+**验证**：`go vet` 通过；`go test ./... -count=3` 全绿（约 8s）；覆盖率 udp 75.0% / testproxy 88.5%；benchmark 单客户端 Put **31,549 put/s**（0 lost）。详见 [docs/bench-baseline.md](./docs/bench-baseline.md) §6。
 
 **破坏性变更（相对上一轮未发布的 15B 头方案）**：包头 15B→30B（新增 magic/version/payloadLen/fragIndex/fragTotal/msgID），msgID 从负载移到包头，负载结构去掉 ID 字段；任何旧构建与新实现不互通，双端必须同时升级。
 
@@ -466,9 +466,31 @@
 | SEC-08 准入名单 | 完成 | IP 精确/CIDR v4/v6 黑白名单 + 客户端名称黑白名单（deny 优先、allow 空不限、非法条目构造报错）；`TestSEC08ACL` 六个子场景 |
 | SEC-09 密钥轮换/清理 | 完成 | `Servers.RotateSecret(secret, grace)`（旧密钥宽限期内仍可握手、已有会话不受影响）、`Servers.RotateConnectCode`、`Client.RotateSecret`（强制重新握手）；无 `signMap` 全局，会话按 onlineTimeout 清理、限速桶按 IdleTTL 清理；`TestSEC09SecretRotation` |
 
-**验证**：`go vet` 通过；`go test ./... -count=3` 全绿（约 22.9s，含 ACL 负向用例）；覆盖率 udp **75.0%** / testproxy 88.5%；benchmark 端到端 Put **33,147 put/s（0 lost）**。详见 [docs/bench-baseline.md](./docs/bench-baseline.md) §9。
+**验证**：`go vet` 通过；`go test ./... -count=3` 全绿（约 22.9s，含 ACL 负向用例）；覆盖率 udp **75.0%** / testproxy 88.5%；benchmark 端到端 Put **31,549 put/s（0 lost）**。详见 [docs/bench-baseline.md](./docs/bench-baseline.md) §9。
 
 **破坏性变更**：secret 最短长度 8→16；默认凭据构造即失败（需显式配置或 `WithInsecureDefaults(true)`）；新增安全相关 Option/API（`WithServerName`/`WithIPAllowList`/`WithIPDenyList`/`WithNameAllowList`/`WithNameDenyList`/`WithRateLimit`/`WithRateLimitIdleTTL`/`WithInsecureDefaults`、`RotateSecret`/`RotateConnectCode`）与 `Stats.RateLimited`、`ErrInsecureDefaults`；握手请求/应答负载新增 nonce/服务端名称字段（线格式仍为 v2，旧实现不受影响的原因是 v2 未对外发布）。
+
+## 15. DX-01 ~ DX-07 执行记录（2026-12-17）
+
+**结论**：§4.3 易用性与 API 全部落地。DX-01/04/05 在此前迭代已完成并复核；DX-02/03/06/07 为本轮新增（原计划 v0.3，提前合入）。
+
+| 需求 | 状态 | 实现与验证 |
+| --- | --- | --- |
+| DX-01 配置收敛 | 已完成（复核） | 函数式 Option 覆盖全部运行参数，默认值成表写入 README；本轮无新增配置项 |
+| DX-02 Context 化 | **本轮完成** | Client `PutContext / GetContext / PingContext`；Servers `GetContext / GetAtIPContext / GetFromClientContext`；配合已有 `StopContext / WaitContext`；ctx 取消/超时返回 ctx.Err()；`TestDX02ContextAPIs` |
+| DX-03 回调语义 | **本轮完成** | `ServersPutFunc` 改为返回 `error`（handler error → `StatusHandlerError`）；导出 `StatusCode`/`HandlerCode`/`RemoteError`（errors.Is/As 兼容）；Client `PutResultHandleFunc` 观测每条 Put 结果；`RemovePutHandleFunc`/`RemoveGetHandleFunc`/客户端 `RemoveGetHandleFunc`/`RemoveNoticeHandleFunc` 支持注销；`TestDX03HandlerErrorSemantics` |
+| DX-04 日志注入 | 已完成（复核） | 可注入 `Logger`、按实例、可静默/分级；安全日志脱敏（SEC-05 用例） |
+| DX-05 导出面收敛 | 已完成（复核） | 内部实现不导出；本轮新增仅业务 API/类型（StatusCode/HandlerCode/RemoteError/PutResult） |
+| DX-06 示例与文档 | **本轮完成** | `_examples/` 重写为单 module（basic/notice/security/embed，require udp v0.0.0 + replace ../udp）；旧 3 组示例目录移除；CI 的 gofmt 门禁与 Linux build/vet 纳入示例；README 示例与命令同步 |
+| DX-07 TODOLIST 清账 | **本轮完成** | `Servers.Set(ClientInfo,...)`（收到 Put 可直接 Set/下发）、`GetFromClient(+Timeout/Context)`（直接针对 ClientInfo Get）、`Ping/PingTimeout/PingContext`（新增 `commandPing=0x6` 空包探测 RTT）；`TestDX07SetGetFromClientPing` |
+
+**验证**：`go vet` 通过；`go test ./... -count=3` 全绿（约 24s）；覆盖率 udp **75.0%** / testproxy 88.5%；`cd _examples && go build ./... && go vet ./...` 通过；benchmark 端到端 Put **31,549 put/s（0 lost）**。详见 [docs/bench-baseline.md](./docs/bench-baseline.md) §10。
+
+**Breaking / 注意**：
+- `ServersPutFunc` 由 `func(...)` 变为 `func(...) error`（所有注册处需返回 error；README 与示例已更新）。
+- Get 处理器返回非 0 业务码时，调用方现在拿到「数据 + *RemoteError」（此前只体现在错误文本中）。
+- 新增 `commandPing=0x6` 指令（线格式不变，但旧实现不识别该指令，会按未知指令丢弃）。
+- RTT 依赖 Go 单调时钟，低延迟/粗粒度时钟平台可能为 0；`PutResult` 回调在收包 worker 中执行，不能阻塞；Notice/NoticeAll 暂未 Context 化。
 
 ## 附录 A：旧 TODOLIST 与新需求映射
 

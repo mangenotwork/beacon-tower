@@ -146,8 +146,9 @@ func BenchmarkEndToEndPut(b *testing.B) {
 
 	var delivered int64
 	s := startTestServers(b, WithLogger(NopLogger()), WithWorkers(8), WithQueueDepth(2048))
-	if err := s.PutHandleFunc("put", func(_ *Servers, _ *ClientInfo, _ []byte) {
+	if err := s.PutHandleFunc("put", func(_ *Servers, _ *ClientInfo, _ []byte) error {
 		atomic.AddInt64(&delivered, 1)
+		return nil
 	}); err != nil {
 		b.Fatalf("注册 put: %v", err)
 	}

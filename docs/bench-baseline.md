@@ -47,20 +47,20 @@ go test -cover ./... -count=1                  # 覆盖率
 
 | 基准 | ns/op | 内存/op | allocs/op |
 | --- | --- | --- | --- |
-| `SealOpenPacket`（256B 负载，AES-256-GCM 封+解，30B 头） | 1,148 | 3,256 B | 11 |
-| `EncodePayload/64B`（JSON+zlib 池化） | 6,026 | 808 B | 6 |
-| `EncodePayload/512B` | 11,899 | 3,338 B | 7 |
-| `DecodePayload/512B` | 15,645 | 43,128 B | 21 |
-| `IDGenerator` | 16.78 | 0 B | 0 |
-| `BacklogAddDel` | 218.9 | 253 B | 3 |
-| `BacklogPending64` | 1,343 | 3,712 B | 65 |
-| `EndToEndPut`（Put→服务端 handler） | 30,168 | 137,269 B | 77 |
+| `SealOpenPacket`（256B 负载，AES-256-GCM 封+解，30B 头） | 1,119 | 3,256 B | 11 |
+| `EncodePayload/64B`（JSON+zlib 池化） | 6,196 | 830 B | 6 |
+| `EncodePayload/512B` | 12,507 | 3,455 B | 7 |
+| `DecodePayload/512B` | 15,548 | 43,096 B | 20 |
+| `IDGenerator` | 16.72 | 0 B | 0 |
+| `BacklogAddDel` | 223.2 | 253 B | 3 |
+| `BacklogPending64` | 1,355 | 3,712 B | 65 |
+| `EndToEndPut`（Put→服务端 handler） | 31,714 | 145,812 B | 79 |
 
 ## 3. 端到端与可靠性（测试观测值）
 
 | 场景 | v0.1 实测 | v0.0.3 基线 |
 | --- | --- | --- |
-| 单客户端 Put 吞吐 | **33,147 put/s** | 2,419 put/s |
+| 单客户端 Put 吞吐 | **31,549 put/s** | 2,419 put/s |
 | 首个 Put 被确定性丢弃 → 补发送达 | **≈100ms** | 4.79s |
 | ACK 丢失后服务端 handler 执行次数 | **1 次**（msgID 去重） | 2 次（重复业务） |
 | Notice ACK 丢失重试后客户端 handler | **1 次** | 无去重（可能重复） |
@@ -152,4 +152,14 @@ go test -cover ./... -count=1                  # 覆盖率
 | 准入名单（SEC-08） | IP/CIDR v4+v6 黑白名单 + 客户端名称黑白名单，deny 优先、非法条目构造报错 | `TestSEC08ACL` 六个子场景、netguard_test ACL |
 | 密钥/连接码轮换（SEC-09） | `Servers.RotateSecret(new, grace)`（旧密钥宽限期可握手、已有会话不受影响）、`RotateConnectCode`、`Client.RotateSecret`（强制重握手）；无包级全局状态，会话/限速桶按超时清理 | `TestSEC09SecretRotation`（已有会话、客户端轮换、新/旧密钥、宽限期外拒绝） |
 
-性能影响：安全能力只作用于握手/每包前的轻量判断（限速桶 1 次 map+mutex、ACL 只读、nonce 校验 16B），端到端 Put 仍为 **33,147 put/s（0 lost）**；`SealOpenPacket` 1,148 ns/op。
+性能影响：安全能力只作用于握手/每包前的轻量判断（限速桶 1 次 map+mutex、ACL 只读、nonce 校验 16B），端到端 Put 仍为 **31,549 put/s（0 lost）**；`SealOpenPacket` 1,148 ns/op。
+## 10. DX-02/03/06/07 易用性验证（本轮补充）
+
+| 能力 | 实现 | 验证 |
+| --- | --- | --- |
+| Context 化（DX-02） | Client `PutContext / GetContext / PingContext`；Servers `GetContext / GetAtIPContext / GetFromClientContext`；`StopContext / WaitContext` 已有 | `TestDX02ContextAPIs`：已取消 ctx 立即返回 `context.Canceled`；80ms 超时 ctx 远早于 handler 300ms 返回 `DeadlineExceeded`；正常 ctx 下 Put/Get 可用 |
+| 回调语义与状态码（DX-03） | `ServersPutFunc` 返回 error → `StatusHandlerError`；导出 `StatusCode`（OK/AuthFail/BadRequest/HandlerError）、`HandlerCode`（OK/BadRequest/NotFound）；`*RemoteError` 支持 errors.Is/As；`PutResultHandleFunc` 观测每条 Put 结果；`RemovePutHandleFunc`/`RemoveGetHandleFunc`/客户端 `Remove*` 可注销 | `TestDX03HandlerErrorSemantics`：handler 返回 error → 客户端回调 StatusHandlerError + RemoteError；Get 非 0 业务码 → 数据 + RemoteError(HandlerCode)；未知 label → BadRequest；注销后再次注销 ErrNotFound |
+| 示例与文档（DX-06） | `_examples/` 重写为单 module：`basic`/`notice`/`security`/`embed`，`require udp v0.0.0 + replace ../udp`；CI gofmt 含示例、Linux stable 上 build/vet 示例 | `cd _examples && go build ./... && go vet ./...` 通过；README 示例链接与运行命令同步 |
+| Set/GetFromClient/Ping（DX-07） | `Servers.Set(ClientInfo, ...)`、`GetFromClient(+Timeout/Context)`；新增 `commandPing=0x6` + `Client.Ping / PingTimeout / PingContext`（空包往返测 RTT） | `TestDX07SetGetFromClientPing`：Put 回调拿 ClientInfo → Set 下发通知、GetFromClient 取数、Ping 往返成功、伪造 ClientInfo 返回 ErrNotFound |
+
+性能影响：DX 能力均为 API 层封装，端到端 Put 仍 **31,549 put/s（0 lost）**；`SealOpenPacket` 1,119 ns/op。覆盖率 `udp` 75.0%。

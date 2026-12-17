@@ -4,12 +4,13 @@ package udp
 type commandCode uint8
 
 const (
-	commandConnect   commandCode = 0x0 // 首次连接，携带连接码
+	commandConnect   commandCode = 0x0 // 首次连接，携带连接码 + client nonce
 	commandPut       commandCode = 0x1 // 客户端上报数据（需要服务端 ACK）
-	commandReply     commandCode = 0x2 // 应答包：ACK / Get 响应 / 连接应答
+	commandReply     commandCode = 0x2 // 应答包：ACK / Get 响应 / 连接应答 / Ping 回包
 	commandHeartbeat commandCode = 0x3 // 心跳（保活）
 	commandNotice    commandCode = 0x4 // 服务端下发通知（需要客户端 ACK）
 	commandGet       commandCode = 0x5 // 请求-响应（双端可发起）
+	commandPing      commandCode = 0x6 // 空包探测，服务端立即回包用于测 RTT（DX-07）
 )
 
 func (c commandCode) String() string {
@@ -26,16 +27,56 @@ func (c commandCode) String() string {
 		return "notice"
 	case commandGet:
 		return "get"
+	case commandPing:
+		return "ping"
 	default:
 		return "unknown"
 	}
 }
 
-// 应答状态码。
+// 应答状态码（对外导出，DX-03）。语义：
+//   - StatusOK：成功；
+//   - StatusAuthFail：认证失败（会话不存在 / 验签失败 / 连接码错误）；
+//   - StatusBadRequest：请求格式或业务层参数错误（例如 label 未注册）；
+//   - StatusHandlerError：业务处理器返回 error（Put handler 返回非 nil 时使用）。
+type StatusCode uint8
+
 const (
-	stateCodeOK       uint8 = 0 // 成功
-	stateCodeAuthFail uint8 = 1 // 认证失败（会话不存在 / 验签失败 / 连接码错误）
-	stateCodeBadReq   uint8 = 2 // 请求格式或业务层错误
+	StatusOK           StatusCode = 0
+	StatusAuthFail     StatusCode = 1
+	StatusBadRequest   StatusCode = 2
+	StatusHandlerError StatusCode = 3
+)
+
+func (c StatusCode) String() string {
+	switch c {
+	case StatusOK:
+		return "ok"
+	case StatusAuthFail:
+		return "auth_failed"
+	case StatusBadRequest:
+		return "bad_request"
+	case StatusHandlerError:
+		return "handler_error"
+	default:
+		return "unknown"
+	}
+}
+
+// HandlerCode 是 Get 处理器的业务返回码约定（DX-03）：0 表示成功；其余码由业务自定义，
+// 建议使用以下预定义值，客户端可通过 *RemoteError 拿到原始值。
+const (
+	HandlerOK         = 0
+	HandlerBadRequest = 1
+	HandlerNotFound   = 2
+)
+
+// 内部线格式沿用 uint8 状态码。
+const (
+	stateCodeOK         uint8 = uint8(StatusOK)
+	stateCodeAuthFail   uint8 = uint8(StatusAuthFail)
+	stateCodeBadReq     uint8 = uint8(StatusBadRequest)
+	stateCodeHandlerErr uint8 = uint8(StatusHandlerError)
 )
 
 // 线格式 v2（PLAN.md REL-05）：包头固定 30 字节。

@@ -3,7 +3,7 @@
 #       让后续每次重构都有可回归的基线。
 # 当前是骨架：bench 回归阈值尚未接入（只归档输出），fuzz 时长暂定 60s，二者在后续版本收紧。
 # 注意：根模块与 udp 子模块都没有 go.sum，setup-go 一律关闭 cache（cache: false）。
-# 门禁范围不含 _examples/：示例将在 v0.3 重写，届时再纳入 gofmt 校验。
+# _examples/ 已于 v0.1.0 重写为可编译示例：gofmt 门禁与 Linux stable 上的 build/vet 都已纳入。
 
 name: CI
 
@@ -26,7 +26,7 @@ permissions:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # 1) 格式门禁：只校验 udp/ 与 tcp/，不含 _examples/
+  # 1) 格式门禁：udp/、tcp/ 与 _examples/
   # ---------------------------------------------------------------------------
   format:
     name: gofmt (udp + tcp)
@@ -41,15 +41,15 @@ jobs:
           go-version: stable
           cache: false
 
-      - name: Check gofmt (excluding _examples)
+      - name: Check gofmt (udp + tcp + examples)
         run: |
-          out="$(gofmt -l udp tcp)"
+          out="$(gofmt -l udp tcp _examples)"
           if [ -n "$out" ]; then
             echo "::error::以下文件未通过 gofmt，请本地执行 gofmt -w 并提交："
             echo "$out"
             exit 1
           fi
-          echo "gofmt clean: udp/ tcp/ 全部已格式化"
+          echo "gofmt clean: udp/ tcp/ _examples/ 全部已格式化"
 
   # ---------------------------------------------------------------------------
   # 2) 构建 + vet + 测试矩阵
@@ -96,6 +96,12 @@ jobs:
       - name: Vet udp module
         working-directory: udp
         run: go vet ./...
+
+      # 示例是独立 module（require udp v0.0.0 + replace ../udp），在 Linux stable 上验证可编译。
+      - name: Build examples
+        if: runner.os == 'Linux' && matrix.go == 'stable'
+        working-directory: _examples
+        run: go build ./... && go vet ./...
 
       # Linux/macOS：带 race + 覆盖率（v0.1 起集成测试已可在 -race 下运行）；
       # Windows runner 默认无 cgo/gcc，-race 不可用，只跑普通测试。

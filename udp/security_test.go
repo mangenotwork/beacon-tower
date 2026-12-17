@@ -141,7 +141,7 @@ func TestSEC03CredentialsEncryptedOnWire(t *testing.T) {
 func TestSEC05LogsDoNotLeakCredentials(t *testing.T) {
 	rec := &secRecordingLogger{}
 	s := startTestServers(t, WithLogger(rec), WithConnectCode(secConnect), WithSecret(secSecretA), WithName(secServerName))
-	if err := s.PutHandleFunc("put", func(*Servers, *ClientInfo, []byte) {}); err != nil {
+	if err := s.PutHandleFunc("put", func(*Servers, *ClientInfo, []byte) error { return nil }); err != nil {
 		t.Fatalf("注册 put: %v", err)
 	}
 	c := startTestClient(t, serverAddr(s), WithLogger(rec), WithConnectCode(secConnect), WithSecret(secSecretA), WithName("node1"))
@@ -244,7 +244,7 @@ func TestSEC06ServerIdentityChecks(t *testing.T) {
 // TestSEC07RateLimit：超过每 IP 令牌桶的包被丢弃并计入 RateLimited，窗口恢复后正常通信（SEC-07）。
 func TestSEC07RateLimit(t *testing.T) {
 	s := startTestServers(t, WithRateLimit(1000, 10), WithConnectCode(secConnect), WithSecret(secSecretA))
-	if err := s.PutHandleFunc("put", func(*Servers, *ClientInfo, []byte) {}); err != nil {
+	if err := s.PutHandleFunc("put", func(*Servers, *ClientInfo, []byte) error { return nil }); err != nil {
 		t.Fatalf("注册 put: %v", err)
 	}
 
@@ -303,7 +303,7 @@ func TestSEC08ACL(t *testing.T) {
 	t.Run("IP 白名单包含本机则放行", func(t *testing.T) {
 		s := startTestServers(t, WithIPAllowList([]string{"127.0.0.1/32"}),
 			WithConnectCode(secConnect), WithSecret(secSecretA))
-		if err := s.PutHandleFunc("put", func(*Servers, *ClientInfo, []byte) {}); err != nil {
+		if err := s.PutHandleFunc("put", func(*Servers, *ClientInfo, []byte) error { return nil }); err != nil {
 			t.Fatalf("注册 put: %v", err)
 		}
 		c := startTestClient(t, serverAddr(s), WithConnectCode(secConnect), WithSecret(secSecretA), WithName("node1"))
@@ -356,7 +356,7 @@ func TestSEC08ACL(t *testing.T) {
 func TestSEC09SecretRotation(t *testing.T) {
 	var delivered int64
 	s := startTestServers(t, WithConnectCode(secConnect), WithSecret(secSecretA))
-	if err := s.PutHandleFunc("put", func(_ *Servers, _ *ClientInfo, _ []byte) { atomic.AddInt64(&delivered, 1) }); err != nil {
+	if err := s.PutHandleFunc("put", func(_ *Servers, _ *ClientInfo, _ []byte) error { atomic.AddInt64(&delivered, 1); return nil }); err != nil {
 		t.Fatalf("注册 put: %v", err)
 	}
 	c := startTestClient(t, serverAddr(s), WithConnectCode(secConnect), WithSecret(secSecretA), WithName("node1"))

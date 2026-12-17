@@ -360,6 +360,17 @@ func (s *Servers) PutHandleFunc(label string, fn ServersPutFunc) error {
 	return nil
 }
 
+// RemovePutHandleFunc 注销 Put 处理器（DX-03：注册可注销）；不存在返回 ErrNotFound。
+func (s *Servers) RemovePutHandleFunc(label string) error {
+	s.handleMu.Lock()
+	defer s.handleMu.Unlock()
+	if _, ok := s.putHandles[label]; !ok {
+		return fmt.Errorf("%w: put label %q", ErrNotFound, label)
+	}
+	delete(s.putHandles, label)
+	return nil
+}
+
 // GetHandleFunc 注册 Get 处理器；重复注册返回 ErrHandlerExists。
 func (s *Servers) GetHandleFunc(label string, fn ServersGetFunc) error {
 	if label == "" {
@@ -374,6 +385,17 @@ func (s *Servers) GetHandleFunc(label string, fn ServersGetFunc) error {
 		return fmt.Errorf("%w: get label %q", ErrHandlerExists, label)
 	}
 	s.getHandles[label] = fn
+	return nil
+}
+
+// RemoveGetHandleFunc 注销 Get 处理器；不存在返回 ErrNotFound。
+func (s *Servers) RemoveGetHandleFunc(label string) error {
+	s.handleMu.Lock()
+	defer s.handleMu.Unlock()
+	if _, ok := s.getHandles[label]; !ok {
+		return fmt.Errorf("%w: get label %q", ErrNotFound, label)
+	}
+	delete(s.getHandles, label)
 	return nil
 }
 
@@ -547,6 +569,8 @@ func (s *Servers) handleJob(job *serverJob) {
 	switch pkt.Command {
 	case commandHeartbeat:
 		s.handleHeartbeat(ss, pkt.MsgID)
+	case commandPing:
+		s.handlePing(ss, pkt.MsgID)
 	case commandPut:
 		s.handlePut(ss, pkt.MsgID, pkt.Data, job.n)
 	case commandGet:
@@ -759,6 +783,18 @@ func (s *Servers) handleHeartbeat(ss *serverSession, msgID uint64) {
 	}
 }
 
+// handlePing 立即回一个空应答，供客户端测量 RTT（DX-07）。
+func (s *Servers) handlePing(ss *serverSession, msgID uint64) {
+	payload, err := encodePayload(replyPayload{Type: uint8(commandPing), StateCode: stateCodeOK}, s.cfg.compression)
+	if err != nil {
+		s.ctr.addError()
+		return
+	}
+	if err := s.writeMessage(ss, commandReply, msgID, payload); err != nil {
+		s.ctr.addError()
+	}
+}
+
 func (s *Servers) handlePut(ss *serverSession, msgID uint64, data []byte, packetSize int) {
 	var req putPayload
 	if err := decodePayload(data, s.cfg.compression, &req); err != nil {
@@ -793,24 +829,25 @@ func (s *Servers) handlePut(ss *serverSession, msgID uint64, data []byte, packet
 		Interactive: time.Now().Unix(),
 		PacketSize:  packetSize,
 	}
-	panicked := s.callPutHandler(fn, info, req.Body)
-	if panicked {
-		s.replyCode(ss, commandPut, msgID, stateCodeBadReq)
-		return
-	}
-	s.replyCode(ss, commandPut, msgID, stateCodeOK)
+	status := s.callPutHandler(fn, info, req.Body)
+	s.replyCode(ss, commandPut, msgID, uint8(status))
 }
 
-func (s *Servers) callPutHandler(fn ServersPutFunc, info *ClientInfo, body []byte) (panicked bool) {
+// callPutHandler 执行业务处理器；返回 error 或 panic 都映射为 StatusHandlerError（DX-03）。
+func (s *Servers) callPutHandler(fn ServersPutFunc, info *ClientInfo, body []byte) (status StatusCode) {
 	defer func() {
 		if r := recover(); r != nil {
-			panicked = true
+			status = StatusHandlerError
 			s.ctr.addError()
 			s.log.Errorf("put handler panic: %v", r)
 		}
 	}()
-	fn(s, info, body)
-	return false
+	if err := fn(s, info, body); err != nil {
+		s.ctr.addError()
+		s.log.Warnf("put handler 返回错误（label/客户端见上下文）: %v", err)
+		return StatusHandlerError
+	}
+	return StatusOK
 }
 
 func (s *Servers) handleGetRequest(ss *serverSession, msgID uint64, data []byte) {
@@ -958,23 +995,90 @@ func (s *Servers) GetAtIPTimeOut(timeout time.Duration, label, name, ip string, 
 }
 
 func (s *Servers) get(timeout time.Duration, label, name, ip string, param []byte) ([]byte, error) {
+	return s.getWithContext(context.Background(), timeout, label, name, ip, param)
+}
+
+// GetContext 带 context 地向指定 name 客户端请求（DX-02）：ctx 取消/超时返回 ctx.Err()。
+func (s *Servers) GetContext(ctx context.Context, label, name string, param []byte) ([]byte, error) {
+	return s.getWithContext(ctx, s.cfg.getTimeout, label, name, "", param)
+}
+
+// GetAtIPContext 带 context 地向指定 name + ip 客户端请求。
+func (s *Servers) GetAtIPContext(ctx context.Context, label, name, ip string, param []byte) ([]byte, error) {
+	return s.getWithContext(ctx, s.cfg.getTimeout, label, name, ip, param)
+}
+
+func (s *Servers) getWithContext(ctx context.Context, timeout time.Duration, label, name, ip string, param []byte) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	targets := s.lookupSessions(name, ip)
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("%w: name=%q ip=%q", ErrNotFound, name, ip)
+	}
+	return s.getFromSession(ctx, timeout, targets[0], label, param)
+}
+
+// GetFromClient 直接针对 Put 回调拿到的 ClientInfo 发起 Get（DX-07）。
+func (s *Servers) GetFromClient(c *ClientInfo, label string, param []byte) ([]byte, error) {
+	return s.GetFromClientTimeout(c, s.cfg.getTimeout, label, param)
+}
+
+// GetFromClientTimeout 是 GetFromClient 的显式超时版本。
+func (s *Servers) GetFromClientTimeout(c *ClientInfo, timeout time.Duration, label string, param []byte) ([]byte, error) {
+	return s.GetFromClientContext(context.Background(), c, timeout, label, param)
+}
+
+// GetFromClientContext 带 context 地直接针对 ClientInfo 发起 Get。
+func (s *Servers) GetFromClientContext(ctx context.Context, c *ClientInfo, timeout time.Duration, label string, param []byte) ([]byte, error) {
+	ss, err := s.sessionForClient(c)
+	if err != nil {
+		return nil, err
+	}
+	return s.getFromSession(ctx, timeout, ss, label, param)
+}
+
+// Set 直接向 Put 回调里的 ClientInfo 下发通知（DX-07：S 端收到 Put 可直接 Set）。
+func (s *Servers) Set(c *ClientInfo, label string, data []byte, retry *NoticeRetry) (NoticeResult, error) {
+	if label == "" {
+		return NoticeResult{}, fmt.Errorf("%w: set label 不能为空", ErrInvalidArgument)
+	}
+	ss, err := s.sessionForClient(c)
+	if err != nil {
+		return NoticeResult{}, err
+	}
+	return s.noticeTargets([]*serverSession{ss}, label, data, retry)
+}
+
+func (s *Servers) sessionForClient(c *ClientInfo) (*serverSession, error) {
+	if c == nil || c.Addr == nil {
+		return nil, fmt.Errorf("%w: ClientInfo 为空", ErrInvalidArgument)
+	}
+	ss := s.sessionOf(c.Addr.String())
+	if ss == nil || ss.name != c.Name {
+		return nil, fmt.Errorf("%w: name=%q addr=%s", ErrNotFound, c.Name, c.Addr)
+	}
+	return ss, nil
+}
+
+func (s *Servers) getFromSession(ctx context.Context, timeout time.Duration, ss *serverSession, label string, param []byte) ([]byte, error) {
 	if timeout <= 0 {
 		timeout = s.cfg.getTimeout
 	}
 	if label == "" {
 		return nil, fmt.Errorf("%w: get label 不能为空", ErrInvalidArgument)
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	select {
 	case <-s.stopCh:
 		return nil, ErrClosed
 	default:
 	}
-
-	targets := s.lookupSessions(name, ip)
-	if len(targets) == 0 {
-		return nil, fmt.Errorf("%w: name=%q ip=%q", ErrNotFound, name, ip)
-	}
-	ss := targets[0]
 
 	id := uint64(s.ids.nextID())
 	payload, err := encodePayload(getPayload{Label: label, Param: param}, s.cfg.compression)
@@ -1004,11 +1108,16 @@ func (s *Servers) get(timeout time.Duration, label, name, ip string, param []byt
 	select {
 	case r := <-pending.ch:
 		if r.stateCode != stateCodeOK {
-			return nil, fmt.Errorf("%w: state=%d handlerCode=%d", ErrRemoteError, r.stateCode, r.handlerCode)
+			return nil, &RemoteError{Status: StatusCode(r.stateCode), HandlerCode: r.handlerCode}
+		}
+		if r.handlerCode != HandlerOK {
+			return r.data, &RemoteError{Status: StatusOK, HandlerCode: r.handlerCode}
 		}
 		return r.data, nil
 	case <-timer.C:
-		return nil, fmt.Errorf("%w: Get label=%q name=%q", ErrTimeout, label, name)
+		return nil, fmt.Errorf("%w: Get label=%q name=%q", ErrTimeout, label, ss.name)
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	case <-s.stopCh:
 		return nil, ErrClosed
 	}

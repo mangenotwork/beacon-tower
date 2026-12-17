@@ -1,6 +1,7 @@
 package udp
 
 import (
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -82,10 +83,40 @@ func (c *counters) snapshot() Stats {
 }
 
 // 处理器类型（注册重复时返回 ErrHandlerExists，不再 panic：PLAN.md C12）。
-type ServersPutFunc func(s *Servers, c *ClientInfo, body []byte)
+//
+// Put handler 返回 error 时，服务端会把应答状态码设为 StatusHandlerError（DX-03）；
+// 客户端可通过 PutResultHandleFunc 观察被拒绝的消息。
+type ServersPutFunc func(s *Servers, c *ClientInfo, body []byte) error
 type ServersGetFunc func(s *Servers, param []byte) (int, []byte)
 type ClientGetFunc func(c *Client, param []byte) (int, []byte)
 type ClientNoticeFunc func(c *Client, data []byte)
+
+// RemoteError 是对端返回的非成功状态（DX-03），支持 errors.As 取业务码：
+//
+//	var re *udp.RemoteError
+//	if errors.As(err, &re) { ... re.Status, re.HandlerCode ... }
+type RemoteError struct {
+	Status      StatusCode
+	HandlerCode int // Get 处理器的业务码（0 表示未设置）
+}
+
+func (e *RemoteError) Error() string {
+	return fmt.Sprintf("beacon-tower: remote status=%s handlerCode=%d", e.Status, e.HandlerCode)
+}
+
+// Unwrap 让 errors.Is(err, ErrRemoteError) 仍然成立（兼容旧调用方）。
+func (e *RemoteError) Unwrap() error { return ErrRemoteError }
+
+// PutResult 描述一次 Put 的最终结果（DX-03）：客户端在收到服务端 ACK 后回调。
+type PutResult struct {
+	Label  string
+	MsgID  int64
+	Status StatusCode
+	Err    error // StatusHandlerError/StatusBadRequest 时给出 *RemoteError
+}
+
+// ClientPutResultFunc 是 Put 结果回调；在收包 worker 中调用，不能阻塞。
+type ClientPutResultFunc func(c *Client, result PutResult)
 
 // dedupSet 是固定容量的 msgID 去重集合（并发安全）。
 // 服务端按客户端名称维护，因此断线重连后仍能识别重复投递（PLAN.md C10）。
