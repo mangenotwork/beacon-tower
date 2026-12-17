@@ -1,6 +1,7 @@
 package udp
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -19,11 +20,12 @@ const maxMissedHeartbeats = 3
 
 // Client 是 UDP 客户端实例。
 //
-// 与 v0.0.3 的关键区别（PLAN.md C2/C4/C6/C9/C10）：
-//   - 状态机显式建模（未连接/连接中/已连接/已关闭），心跳回包丢失会触发重连而不是停摆 5s；
-//   - 不再接管信号、不再 os.Exit；Start/Stop 可嵌入宿主程序；
-//   - 积压是实例级、可配置目录/批量/限速，只在「已连接」时按批次补发，不会整队灌出；
-//   - 服务端按 msgID 去重，ACK 丢失后的重传不会重复执行业务。
+// 与 v0.0.3 的关键区别（PLAN.md C2/C4/C6/C9/C10/C12）：
+//   - 状态机显式建模，心跳回包丢失会触发重连而不是停摆；
+//   - 不再接管信号、不再 os.Exit；Start/Wait/Stop 可嵌入宿主程序；
+//   - 积压是实例级、可配置目录/批量/限速，只在已连接时按批次补发；
+//   - 服务端按 msgID 去重，ACK 丢失后的重传不会重复执行业务；
+//   - 线格式 v2 支持消息分片（REL-05/REL-06），大消息自动拆分、接收端重组。
 type Client struct {
 	host string
 
@@ -51,13 +53,11 @@ type Client struct {
 	handleMu      sync.RWMutex
 
 	backlog *backlog
+	asm     *assembler
+	seen    *dedupSet
 
 	getsMu sync.Mutex
-	gets   map[int64]*clientGetPending
-
-	seenMu    sync.Mutex
-	seen      map[int64]struct{}
-	seenOrder []int64
+	gets   map[uint64]*clientGetPending
 
 	lifeMu   sync.Mutex
 	started  bool
@@ -117,6 +117,13 @@ func NewClient(host string, opts ...Option) (*Client, error) {
 		return nil, err
 	}
 
+	asmCfg := assemblyConfig{
+		Timeout:      cfg.reassemblyTimeout,
+		MaxStates:    cfg.maxAssemblies,
+		MaxBytes:     int64(cfg.maxMessage) * 2,
+		MaxFragments: cfg.maxFragments,
+	}
+
 	c := &Client{
 		host:          host,
 		cfg:           cfg,
@@ -128,8 +135,9 @@ func NewClient(host string, opts ...Option) (*Client, error) {
 		getHandles:    make(map[string]ClientGetFunc),
 		noticeHandles: make(map[string]ClientNoticeFunc),
 		backlog:       bl,
-		gets:          make(map[int64]*clientGetPending),
-		seen:          make(map[int64]struct{}),
+		asm:           newAssembler(asmCfg),
+		seen:          newDedupSet(dedupWindowSize),
+		gets:          make(map[uint64]*clientGetPending),
 		stopCh:        make(chan struct{}),
 	}
 	c.jobCh = make(chan *clientJob, cfg.queueDepth)
@@ -138,8 +146,8 @@ func NewClient(host string, opts ...Option) (*Client, error) {
 	if cfg.connectCode == defaultConnectCode && cfg.secret == defaultSecret {
 		logger.Warnf("使用默认连接码/密钥（不安全），生产环境请通过 WithConnectCode / WithSecret 配置；日志不会打印凭据")
 	}
-	logger.Infof("客户端已创建（name=%q, host=%s, workers=%d, heartbeat=%v）",
-		cfg.name, host, cfg.workers, cfg.heartbeat)
+	logger.Infof("客户端已创建（name=%q, host=%s, workers=%d, heartbeat=%v, maxMessage=%d）",
+		cfg.name, host, cfg.workers, cfg.heartbeat, cfg.maxMessage)
 	return c, nil
 }
 
@@ -148,13 +156,6 @@ func backlogFileName(name string) string {
 		return "client.udb"
 	}
 	return name + ".udb"
-}
-
-// resetStarted 在 Start 失败时回滚启动标记，允许调用方修复配置后重试。
-func (c *Client) resetStarted() {
-	c.lifeMu.Lock()
-	c.started = false
-	c.lifeMu.Unlock()
 }
 
 // GetName 返回客户端名称。
@@ -176,7 +177,7 @@ func (c *Client) LocalAddr() net.Addr {
 // Stats 返回实例统计快照。
 func (c *Client) Stats() Stats { return c.ctr.snapshot() }
 
-// Start 建立 socket、加载积压、启动收发与心跳/重连循环。可重复调用。
+// Start 建立 socket、加载积压、启动收发与心跳/重连循环，并立即发起首次握手。
 func (c *Client) Start() error {
 	c.lifeMu.Lock()
 	if c.started {
@@ -224,9 +225,15 @@ func (c *Client) Start() error {
 	c.wg.Add(1)
 	go c.drainLoop()
 
-	// 立即发起首次握手，不等待第一个心跳周期。
 	c.sendConnect()
 	return nil
+}
+
+// resetStarted 在 Start 失败时回滚启动标记，允许调用方修复配置后重试。
+func (c *Client) resetStarted() {
+	c.lifeMu.Lock()
+	c.started = false
+	c.lifeMu.Unlock()
 }
 
 // Run 是「Start + Wait」的便捷方法，阻塞直到 Stop；不接管信号、不 os.Exit。
@@ -240,6 +247,21 @@ func (c *Client) Run() error {
 
 // Wait 阻塞直到收发/心跳循环全部退出。
 func (c *Client) Wait() { c.wg.Wait() }
+
+// WaitContext 带取消的 Wait：ctx 取消时返回 ctx.Err()。
+func (c *Client) WaitContext(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		c.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
 // Stop 优雅停止：停止收发、把未确认积压落盘、关闭 socket。幂等。
 func (c *Client) Stop() error {
@@ -258,6 +280,18 @@ func (c *Client) Stop() error {
 		}
 	})
 	return c.stopErr
+}
+
+// StopContext 带超时/取消的 Stop：ctx 到期返回 ctx.Err()，实例仍会在后台完成停止。
+func (c *Client) StopContext(ctx context.Context) error {
+	done := make(chan error, 1)
+	go func() { done <- c.Stop() }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (c *Client) readLoop() {
@@ -302,23 +336,24 @@ func (c *Client) workerLoop() {
 }
 
 func (c *Client) handleJob(job *clientJob) {
-	if job.n < wireHeaderSize {
+	cmd, bootstrap, err := peekWireHeader(job.buf, job.n)
+	if err != nil {
 		c.ctr.addError()
 		return
 	}
-	data := job.buf[:job.n]
-	cmd := commandCode(data[0])
-	bootstrap := data[12]&wireFlagBootstrap != 0
-
 	if bootstrap {
 		if cmd != commandReply {
 			c.ctr.addError()
 			return
 		}
-		key := bootstrapKeyFromSecret(c.cfg.secret)
-		pkt, err := openPacket(key, true, data, job.n)
+		bootKey := bootstrapKeyFromSecret(c.cfg.secret)
+		pkt, err := openPacket(bootKey, true, job.buf[:job.n], job.n)
 		if err != nil {
 			c.ctr.addAuthFail()
+			return
+		}
+		if pkt.Command != cmd {
+			c.ctr.addError()
 			return
 		}
 		c.handleConnectReply(pkt.Data)
@@ -332,9 +367,13 @@ func (c *Client) handleJob(job *clientJob) {
 		c.ctr.addAuthFail()
 		return
 	}
-	pkt, err := openPacket(sess.key, false, data, job.n)
+	pkt, err := openPacket(sess.key, false, job.buf[:job.n], job.n)
 	if err != nil {
-		c.ctr.addAuthFail()
+		if errors.Is(err, ErrAuthFailed) {
+			c.ctr.addAuthFail()
+		} else {
+			c.ctr.addError()
+		}
 		return
 	}
 	if pkt.Command != cmd {
@@ -346,20 +385,39 @@ func (c *Client) handleJob(job *clientJob) {
 		return
 	}
 
+	if pkt.FragTotal > 1 {
+		// Notice 的重复分片（服务端重试整条消息）：直接补 ACK，不再重组/执行。
+		if pkt.Command == commandNotice && c.seen.has(int64(pkt.MsgID)) {
+			rep := replyPayload{Type: uint8(commandNotice), StateCode: stateCodeOK}
+			c.replyWith(sess, pkt.MsgID, rep)
+			return
+		}
+		complete, assembled, aerr := c.asm.add(pkt.MsgID, pkt.FragIndex, pkt.FragTotal, pkt.Data, time.Now())
+		if aerr != nil {
+			c.ctr.addError()
+			c.log.Debugf("客户端分片重组失败: msgID=%d err=%v", pkt.MsgID, aerr)
+			return
+		}
+		if !complete {
+			return
+		}
+		pkt.Data = assembled
+	}
+
 	switch pkt.Command {
 	case commandReply:
-		c.handleReply(pkt.Data)
+		c.handleReply(pkt.MsgID, pkt.Data)
 	case commandGet:
-		c.handleGetRequest(sess, pkt.Data)
+		c.handleGetRequest(sess, pkt.MsgID, pkt.Data)
 	case commandNotice:
-		c.handleNotice(sess, pkt.Data)
+		c.handleNotice(sess, pkt.MsgID, pkt.Data)
 	default:
 		c.ctr.addError()
 	}
 }
 
 func (c *Client) handleConnectReply(data []byte) {
-	// 已连接后忽略重复/重放的连接应答，避免攻击者用旧应答把会话密钥回退。
+	// 已连接后忽略重复/重放的连接应答，避免旧应答把会话密钥回退。
 	if atomic.LoadInt32(&c.state) == clientStateConnected {
 		return
 	}
@@ -374,6 +432,9 @@ func (c *Client) handleConnectReply(data []byte) {
 		c.log.Errorf("派生会话密钥失败: %v", err)
 		return
 	}
+
+	// 新会话开始：丢弃上一会话遗留的未完成分片。
+	c.asm.reset()
 
 	c.mu.Lock()
 	already := atomic.LoadInt32(&c.state) == clientStateConnected
@@ -390,7 +451,7 @@ func (c *Client) handleConnectReply(data []byte) {
 	}
 }
 
-func (c *Client) handleReply(data []byte) {
+func (c *Client) handleReply(msgID uint64, data []byte) {
 	var rep replyPayload
 	if err := decodePayload(data, c.cfg.compression, &rep); err != nil {
 		c.ctr.addError()
@@ -403,10 +464,10 @@ func (c *Client) handleReply(data []byte) {
 		c.mu.Unlock()
 		atomic.StoreInt64(&c.lastReply, time.Now().UnixNano())
 	case commandPut:
-		c.onPutAck(rep.ID, rep.StateCode)
+		c.onPutAck(msgID, rep.StateCode)
 	case commandGet:
 		c.getsMu.Lock()
-		pending, ok := c.gets[rep.ID]
+		pending, ok := c.gets[msgID]
 		c.getsMu.Unlock()
 		if !ok {
 			return
@@ -421,7 +482,8 @@ func (c *Client) handleReply(data []byte) {
 	}
 }
 
-func (c *Client) onPutAck(id int64, state uint8) {
+func (c *Client) onPutAck(msgID uint64, state uint8) {
+	id := int64(msgID)
 	c.mu.Lock()
 	delete(c.lastSent, id)
 	c.mu.Unlock()
@@ -433,20 +495,20 @@ func (c *Client) onPutAck(id int64, state uint8) {
 		// 服务端明确拒绝（如 label 未注册）：放弃该消息，避免积压无限重试。
 		c.backlog.del(id)
 		c.ctr.addError()
-		c.log.Errorf("服务端拒绝 Put（id=%d, state=%d），已放弃该消息", id, state)
+		c.log.Errorf("服务端拒绝 Put（msgID=%d, state=%d），已放弃该消息", msgID, state)
 	default:
 		c.markDisconnected("PUT 应答认证失败")
 	}
 }
 
-func (c *Client) handleGetRequest(sess *clientSession, data []byte) {
+func (c *Client) handleGetRequest(sess *clientSession, msgID uint64, data []byte) {
 	var req getPayload
 	if err := decodePayload(data, c.cfg.compression, &req); err != nil {
 		c.ctr.addError()
 		return
 	}
-	if req.Label == "" || req.ID == 0 {
-		c.replyWith(sess, replyPayload{Type: uint8(commandGet), ID: req.ID, StateCode: stateCodeBadReq})
+	if req.Label == "" {
+		c.replyWith(sess, msgID, replyPayload{Type: uint8(commandGet), StateCode: stateCodeBadReq})
 		return
 	}
 	c.handleMu.RLock()
@@ -454,11 +516,11 @@ func (c *Client) handleGetRequest(sess *clientSession, data []byte) {
 	c.handleMu.RUnlock()
 	if !ok {
 		c.log.Warnf("收到未注册的 get label=%q", req.Label)
-		c.replyWith(sess, replyPayload{Type: uint8(commandGet), ID: req.ID, StateCode: stateCodeBadReq})
+		c.replyWith(sess, msgID, replyPayload{Type: uint8(commandGet), StateCode: stateCodeBadReq})
 		return
 	}
 
-	resp := replyPayload{Type: uint8(commandGet), ID: req.ID, StateCode: stateCodeOK}
+	resp := replyPayload{Type: uint8(commandGet), StateCode: stateCodeOK}
 	panicked := false
 	func() {
 		defer func() {
@@ -471,25 +533,35 @@ func (c *Client) handleGetRequest(sess *clientSession, data []byte) {
 		resp.HandlerCode, resp.Data = fn(c, req.Param)
 	}()
 	if panicked {
-		resp = replyPayload{Type: uint8(commandGet), ID: req.ID, StateCode: stateCodeBadReq}
+		resp = replyPayload{Type: uint8(commandGet), StateCode: stateCodeBadReq}
 	}
-	c.replyWith(sess, resp)
+	payload, err := encodePayload(resp, c.cfg.compression)
+	if err != nil {
+		c.ctr.addError()
+		return
+	}
+	if len(payload) > c.cfg.maxMessage {
+		c.log.Warnf("get 应答超过 maxMessage（%d>%d），返回 badReq", len(payload), c.cfg.maxMessage)
+		c.replyWith(sess, msgID, replyPayload{Type: uint8(commandGet), StateCode: stateCodeBadReq})
+		return
+	}
+	c.replyWith(sess, msgID, resp)
 }
 
-func (c *Client) handleNotice(sess *clientSession, data []byte) {
+func (c *Client) handleNotice(sess *clientSession, msgID uint64, data []byte) {
 	var req noticePayload
 	if err := decodePayload(data, c.cfg.compression, &req); err != nil {
 		c.ctr.addError()
 		return
 	}
-	if req.ID == 0 || req.Label == "" {
+	if req.Label == "" {
 		c.ctr.addError()
 		return
 	}
 	// 先 ACK（丢 ACK 时服务端会重发；重发不再重复执行业务）。
-	c.replyWith(sess, replyPayload{Type: uint8(commandNotice), ID: req.ID, StateCode: stateCodeOK})
+	c.replyWith(sess, msgID, replyPayload{Type: uint8(commandNotice), StateCode: stateCodeOK})
 
-	if c.markNoticeSeen(req.ID) {
+	if c.seen.mark(int64(msgID)) {
 		return
 	}
 	c.handleMu.RLock()
@@ -510,53 +582,52 @@ func (c *Client) handleNotice(sess *clientSession, data []byte) {
 	}()
 }
 
-func (c *Client) replyWith(sess *clientSession, rep replyPayload) {
+func (c *Client) replyWith(sess *clientSession, msgID uint64, rep replyPayload) {
 	payload, err := encodePayload(rep, c.cfg.compression)
 	if err != nil {
 		c.ctr.addError()
 		return
 	}
-	wire, err := sess.seal(commandReply, c.cfg.name, payload, c.cfg.maxDatagram)
-	if err != nil {
+	if err := c.writeMessage(sess, commandReply, msgID, payload); err != nil {
 		c.ctr.addError()
-		return
+		c.markDisconnected("应答发送失败")
 	}
+}
+
+// writeMessage 把一个完整消息按 chunkSize 分片、逐片 AEAD 封装并发送（REL-06）。
+func (c *Client) writeMessage(sess *clientSession, cmd commandCode, msgID uint64, payload []byte) error {
+	if len(payload) > c.cfg.maxMessage {
+		return fmt.Errorf("%w: %d > %d", ErrMessageTooLarge, len(payload), c.cfg.maxMessage)
+	}
+	chunks := splitMessageSlices(payload, c.cfg.chunkSize)
+	if len(chunks) > c.cfg.maxFragments {
+		return fmt.Errorf("%w: 分片数 %d 超过上限 %d", ErrMessageTooLarge, len(chunks), c.cfg.maxFragments)
+	}
+	total := uint16(len(chunks))
+
 	c.mu.RLock()
 	conn := c.conn
 	c.mu.RUnlock()
 	if conn == nil {
-		return
+		return ErrNotStarted
 	}
-	if _, err := conn.Write(wire); err != nil {
-		c.ctr.addError()
-		c.markDisconnected("应答发送失败")
-		return
+	for i, chunk := range chunks {
+		wire, err := sess.sealMessage(cmd, c.cfg.name, msgID, uint16(i), total, chunk, c.cfg.maxDatagram)
+		if err != nil {
+			return fmt.Errorf("封会话包失败: %w", err)
+		}
+		if _, err := conn.Write(wire); err != nil {
+			return fmt.Errorf("发送会话包失败: %w", err)
+		}
+		c.ctr.addSent()
 	}
-	c.ctr.addSent()
-}
-
-func (c *Client) markNoticeSeen(id int64) bool {
-	c.seenMu.Lock()
-	defer c.seenMu.Unlock()
-	if _, ok := c.seen[id]; ok {
-		return true
-	}
-	c.seen[id] = struct{}{}
-	c.seenOrder = append(c.seenOrder, id)
-	if len(c.seenOrder) > dedupWindowSize {
-		oldest := c.seenOrder[0]
-		c.seenOrder = c.seenOrder[1:]
-		delete(c.seen, oldest)
-	}
-	return false
+	return nil
 }
 
 // ---- 状态机 / 心跳 / 重连 ----
 
 func (c *Client) livenessLoop() {
 	defer c.wg.Done()
-	// tick 取「心跳周期」与「重连最小退避」中较小者：既保证心跳按时发送，
-	// 也让断线后的重连尝试不受 5s 心跳周期拖累。
 	tick := c.cfg.heartbeat
 	if c.cfg.reconnectMin < tick {
 		tick = c.cfg.reconnectMin
@@ -577,6 +648,7 @@ func (c *Client) livenessLoop() {
 }
 
 func (c *Client) livenessTick(now time.Time) {
+	c.asm.prune(now)
 	switch atomic.LoadInt32(&c.state) {
 	case clientStateConnecting:
 		c.mu.RLock()
@@ -606,8 +678,8 @@ func (c *Client) livenessTick(now time.Time) {
 }
 
 func (c *Client) sendConnect() {
-	payload := []byte(c.cfg.connectCode)
-	wire, err := sealPacket(bootstrapKeyFromSecret(c.cfg.secret), true, commandConnect, c.cfg.name, 0, payload, c.cfg.maxDatagram)
+	wire, err := sealBootstrapMessage(bootstrapKeyFromSecret(c.cfg.secret), commandConnect,
+		c.cfg.name, []byte(c.cfg.connectCode), c.cfg.maxDatagram)
 	if err != nil {
 		c.ctr.addError()
 		c.log.Errorf("封连接包失败: %v", err)
@@ -645,17 +717,11 @@ func (c *Client) sendHeartbeat() {
 		c.markDisconnected("心跳时无会话")
 		return
 	}
-	wire, err := sess.seal(commandHeartbeat, c.cfg.name, nil, c.cfg.maxDatagram)
-	if err != nil {
-		c.ctr.addError()
-		return
-	}
-	if _, err := conn.Write(wire); err != nil {
+	msgID := uint64(c.ids.nextID())
+	if err := c.writeMessage(sess, commandHeartbeat, msgID, nil); err != nil {
 		c.ctr.addError()
 		c.markDisconnected("心跳发送失败")
-		return
 	}
-	c.ctr.addSent()
 }
 
 func (c *Client) markDisconnected(reason string) {
@@ -679,9 +745,9 @@ func (c *Client) markDisconnected(reason string) {
 
 func (c *Client) drainLoop() {
 	defer c.wg.Done()
-	interval := c.cfg.heartbeat / 2
-	if interval < 50*time.Millisecond {
-		interval = 50 * time.Millisecond
+	interval := c.cfg.drainInterval
+	if interval < 5*time.Millisecond {
+		interval = 5 * time.Millisecond
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -699,8 +765,6 @@ func (c *Client) drainOnce(now time.Time) {
 	if !c.Connected() {
 		return
 	}
-	// 连接（或重连）建立后重新载入磁盘上未确认的积压，覆盖「运行期 flush 到磁盘、
-	// 之后断线」的数据；load 会跳过已确认 ID，不会重放旧消息。
 	c.mu.Lock()
 	needLoad := c.pendingLoad
 	if needLoad {
@@ -732,34 +796,28 @@ func (c *Client) drainOnce(now time.Time) {
 	}
 }
 
-// sendPut 发送一条积压项；返回 false 表示连接已不可用、应停止本轮补发。
+// sendPut 发送一条积压项（按需分片）；返回 false 表示连接已不可用、应停止本轮补发。
 func (c *Client) sendPut(item backlogItem) bool {
 	c.mu.RLock()
 	sess := c.session
-	conn := c.conn
 	c.mu.RUnlock()
-	if sess == nil || conn == nil {
+	if sess == nil {
 		return false
 	}
-	wire, err := sess.seal(commandPut, c.cfg.name, item.Body, c.cfg.maxDatagram)
-	if err != nil {
+	if err := c.writeMessage(sess, commandPut, uint64(item.ID), item.Body); err != nil {
 		c.ctr.addError()
-		if errors.Is(err, ErrPacketTooLarge) {
+		if errors.Is(err, ErrMessageTooLarge) || errors.Is(err, ErrPacketTooLarge) {
 			// 超长消息不可能发出：丢弃并记录，避免毒化整个积压队列。
 			c.backlog.del(item.ID)
 			c.mu.Lock()
 			delete(c.lastSent, item.ID)
 			c.mu.Unlock()
-			c.log.Errorf("积压项 %d（label=%q）超过 maxDatagram，已丢弃", item.ID, item.Label)
+			c.log.Errorf("积压项 %d（label=%q）无法编码发送（%v），已丢弃", item.ID, item.Label, err)
+			return true
 		}
-		return true
-	}
-	if _, err := conn.Write(wire); err != nil {
-		c.ctr.addError()
 		c.markDisconnected("补发写入失败")
 		return false
 	}
-	c.ctr.addSent()
 	c.mu.Lock()
 	c.lastSent[item.ID] = time.Now()
 	c.mu.Unlock()
@@ -768,8 +826,8 @@ func (c *Client) sendPut(item backlogItem) bool {
 
 // ---- 业务 API ----
 
-// Put 上报数据：先入实例积压，再在已连接时立即发送；确认由服务端 ACK 驱动。
-// 超过 maxDatagram 的消息直接返回 ErrPacketTooLarge（PLAN.md C12：不静默发送）。
+// Put 上报数据：先完成编码与大小校验，再入实例积压；已连接时立即发送。
+// 单条消息超过 maxMessage 返回 ErrMessageTooLarge（不再静默发送，PLAN.md C12）。
 func (c *Client) Put(label string, data []byte) error {
 	if label == "" {
 		return fmt.Errorf("%w: put label 不能为空", ErrInvalidArgument)
@@ -777,29 +835,42 @@ func (c *Client) Put(label string, data []byte) error {
 	if atomic.LoadInt32(&c.state) == clientStateClosed {
 		return ErrClosed
 	}
-	id := c.ids.nextID()
-	payload, err := encodePayload(putPayload{Label: label, ID: id, Body: data}, c.cfg.compression)
+	msgID := uint64(c.ids.nextID())
+	payload, err := encodePayload(putPayload{Label: label, Body: data}, c.cfg.compression)
 	if err != nil {
 		return err
 	}
-	if len(payload)+wireHeaderSize+wireTagSize > c.cfg.maxDatagram {
-		return fmt.Errorf("%w: 负载 %d 字节超过上限 %d", ErrPacketTooLarge, len(payload), c.cfg.maxDatagram-wireHeaderSize-wireTagSize)
+	if err := c.checkMessageSize(payload); err != nil {
+		return err
 	}
-	if err := c.backlog.add(backlogItem{ID: id, Label: label, Body: payload}); err != nil {
+	if err := c.backlog.add(backlogItem{ID: int64(msgID), Label: label, Body: payload}); err != nil {
 		return err
 	}
 	if c.Connected() {
-		c.sendPut(backlogItem{ID: id, Label: label, Body: payload})
+		c.sendPut(backlogItem{ID: int64(msgID), Label: label, Body: payload})
 	}
 	return nil
 }
 
-// Get 向服务端发起请求-响应；未连接时快速失败（不再阻塞直到超时）。
+func (c *Client) checkMessageSize(payload []byte) error {
+	if len(payload) > c.cfg.maxMessage {
+		return fmt.Errorf("%w: 编码后 %d 字节超过 maxMessage=%d（可分片，但消息本身有上限）",
+			ErrMessageTooLarge, len(payload), c.cfg.maxMessage)
+	}
+	chunks := splitMessageSlices(payload, c.cfg.chunkSize)
+	if len(chunks) > c.cfg.maxFragments {
+		return fmt.Errorf("%w: 分片数 %d 超过上限 %d（可调大 WithMaxMessage 或 WithMaxDatagram）",
+			ErrMessageTooLarge, len(chunks), c.cfg.maxFragments)
+	}
+	return nil
+}
+
+// Get 向服务端发起请求-响应；未连接时快速失败。
 func (c *Client) Get(label string, param []byte) ([]byte, error) {
 	return c.GetTimeout(label, param, c.cfg.getTimeout)
 }
 
-// GetTimeout 指定超时地向服务端发起请求。
+// GetTimeout 指定超时地向服务端发起请求；大参数/大应答会自动分片与重组。
 func (c *Client) GetTimeout(label string, param []byte, timeout time.Duration) ([]byte, error) {
 	if label == "" {
 		return nil, fmt.Errorf("%w: get label 不能为空", ErrInvalidArgument)
@@ -811,40 +882,37 @@ func (c *Client) GetTimeout(label string, param []byte, timeout time.Duration) (
 		timeout = c.cfg.getTimeout
 	}
 
-	id := c.ids.nextID()
-	payload, err := encodePayload(getPayload{Label: label, ID: id, Param: param}, c.cfg.compression)
+	msgID := uint64(c.ids.nextID())
+	payload, err := encodePayload(getPayload{Label: label, Param: param}, c.cfg.compression)
 	if err != nil {
+		return nil, err
+	}
+	if err := c.checkMessageSize(payload); err != nil {
 		return nil, err
 	}
 
 	c.mu.RLock()
 	sess := c.session
-	conn := c.conn
 	c.mu.RUnlock()
-	if sess == nil || conn == nil {
+	if sess == nil {
 		return nil, fmt.Errorf("%w: 会话不可用", ErrNotConnected)
 	}
 
 	pending := &clientGetPending{ch: make(chan serverGetResult, 1)}
 	c.getsMu.Lock()
-	c.gets[id] = pending
+	c.gets[msgID] = pending
 	c.getsMu.Unlock()
 	defer func() {
 		c.getsMu.Lock()
-		delete(c.gets, id)
+		delete(c.gets, msgID)
 		c.getsMu.Unlock()
 	}()
 
-	wire, err := sess.seal(commandGet, c.cfg.name, payload, c.cfg.maxDatagram)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := conn.Write(wire); err != nil {
+	if err := c.writeMessage(sess, commandGet, msgID, payload); err != nil {
 		c.ctr.addError()
 		c.markDisconnected("GET 发送失败")
 		return nil, fmt.Errorf("beacon-tower: 发送 Get 失败: %w", err)
 	}
-	c.ctr.addSent()
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()

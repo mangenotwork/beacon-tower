@@ -1,21 +1,22 @@
 # beacon-tower
 
-**基于 UDP 的应用层网络传输协议库**：为 C/S（Client/Server）架构提供认证加密、确认重传、断线补发、积压持久化与可嵌入的生命周期管理。
+**基于 UDP 的应用层网络传输协议库**：为 C/S（Client/Server）架构提供认证加密、确认重传、消息分片重组、断线补发、积压持久化与可嵌入的生命周期管理。
 
-> 当前实现为 `udp/` 子模块的 **v0.1.0「可信」重构**（对应 [PLAN.md](./PLAN.md) 迭代 1，修复 C1–C15）。线格式与 v0.0.3 **不兼容**，双端必须同时升级。
+> 当前实现为 `udp/` 子模块的 **v0.1.0「可信」重构**（对应 [PLAN.md](./PLAN.md) 迭代 1，修复 C1–C15；原计划 v0.2 的 REL-05/REL-06「线格式 v2 + 消息分片重组」已并入本次交付）。线格式与 v0.0.3 **不兼容**，双端必须同时升级。
 > Go 1.19+，**零第三方依赖**（仅标准库）。TCP 尚未实现。
 
 ## 特性
 
-- **认证加密** — AES-256-GCM AEAD；密钥由 `secret` 经 `SHA-256` + `HMAC-SHA256` 派生，握手时服务端下发 8 字节随机会话盐；包头与负载一同纳入 AAD 认证；不再有明文签名、DES-ECB、明文连接码。
-- **防重放** — 每个会话每包携带单调递增 `counter`，接收端用 64 位滑动窗口去重；过旧、重复的包直接丢弃并计数。
-- **可靠投递** — `Put` 先写入实例级积压再发送；服务端按「客户端 name + msgID」去重（断线重连后仍有效），ACK 丢失后的重传不会重复执行业务；未确认消息在已连接时按心跳半周期在线重传。
+- **认证加密** — AES-256-GCM AEAD；密钥由 `secret` 经 `SHA-256` + `HMAC-SHA256` 派生，握手时服务端下发 8 字节随机会话盐；完整 30 字节包头以 AAD 参与认证；不再有明文签名、DES-ECB、明文连接码。
+- **防重放** — 每个会话每个数据报（含每个分片）携带单调递增 `counter`，接收端用 64 位滑动窗口去重；过旧、重复的包直接丢弃并计数。
+- **可靠投递** — `Put` 先写入实例级积压再发送；服务端按「客户端 name + msgID」去重（断线重连后仍有效），ACK 丢失后的重传不会重复执行业务；未确认消息由独立补发循环（默认 50ms 一轮）在线重传，同一消息两次重传间隔至少 `heartbeat/2`。
+- **大消息分片** — 单条消息超出单个分片容量时自动分片，接收端按包头 `msgID` 重组（默认单条 ≤ 64 KiB，可配 1 KiB–1 MiB）；每片独立 AEAD 与独立 `counter`，分片丢失靠整条消息重传与 msgID 去重补齐。
 - **断线补发** — 积压可落盘（`长度 + CRC32 + JSON` 追加写），`Stop` 时压缩整理；重启或重连后自动补发。内存积压有上限，弱网恢复按批补发，避免瞬间雪崩。
 - **可嵌入** — `New` 只构造（`NewServers` 额外 bind 端口），`Start` / `Run` / `Wait` / `Stop`（幂等）；不接管信号、不 `os.Exit`，信号与退出流程由宿主程序决定。
 - **实例隔离** — 没有任何包级全局状态（旧版的 `signMap` / `backlog` / `GetDataMap` / `NoticeDataMap` 均已移除）；同进程可跑多个 `Servers` / `Client` 实例。
 - **可观测** — 可注入 `Logger`（默认 stderr，可静默/分级）；`Stats()` 暴露收发包、丢弃、解包错误、认证失败、重放计数；`OnLineTable()` 返回 `name@addr` 在线快照。
-- **可配置** — 函数式 `Option`，心跳、超时、重试、MTU、并发度、积压上限/目录/批量、重连退避、ID 节点号均可配；默认值见 [udp/config.go](./udp/config.go)。
-- **轻量** — 固定 15 字节明文头 + AEAD 负载，单数据报默认 ≤ 1200 字节（避免 IP 分片）；编解码只依赖标准库（`encoding/json`、`compress/zlib`、`crypto/*`）。
+- **可配置** — 函数式 `Option`，心跳、超时、重试、`maxDatagram`、单条消息上限 `maxMessage`、重组超时/并发组数、积压上限/目录/批量、重连退避、ID 节点号均可配；默认值见 [udp/config.go](./udp/config.go)。
+- **轻量** — 固定 30 字节明文头 + AEAD 负载，单数据报默认 ≤ 1200 字节（避免 IP 分片）；大消息自动分片，无需业务层拆分；编解码只依赖标准库（`encoding/json`、`compress/zlib`、`crypto/*`）。
 
 ---
 
@@ -126,7 +127,7 @@ func main() {
 
 			// Put 先入积压，已连接时立即发送；确认由服务端 ACK 驱动。
 			if err := c.Put("report", []byte(fmt.Sprintf("第 %d 条数据", i))); err != nil {
-				log.Printf("Put 失败（超过单包上限或积压已满）: %v", err)
+				log.Printf("Put 失败（超过 maxMessage 或积压已满）: %v", err)
 			}
 
 			// Get 是同步请求-响应；握手完成后才可用，未连接时快速返回 ErrNotConnected。
@@ -158,28 +159,36 @@ func main() {
 
 ## 协议与安全设计
 
-### 1. 线格式：15 字节包头 + AEAD 负载
+### 1. 线格式 v2：30 字节包头 + AEAD 负载
 
 ```
- 0        1                      8        12      13      15
-+--------+----------------------+--------+-------+-------+------------------------------+
-| cmd(1) | name(7，空格补位)     |counter(4)|flags(1)|reserved(2)| 负载（密文 + 16B tag）    |
-+--------+----------------------+--------+-------+-------+------------------------------+
-固定 15 字节明文头（参与 AEAD 认证）                    变长：
+包头（固定 30 字节，多字节整数均为小端）：
+ 0..1   magic(2B)       2   version(1B)     3   command(1B)     4   flags(1B)
+ 5..11  name(7B)        12..15 counter(4B)  16..17 payloadLen(2B)
+18..19  fragIndex(2B)  20..21 fragTotal(2B) 22..29 msgID(8B)
+
+负载（紧跟包头）：
   session 包   = 密文 || 16B tag
   bootstrap 包 = 8B 随机盐 || 密文 || 16B tag
 ```
 
 | 偏移 | 字段 | 长度 | 说明 |
 | --- | --- | --- | --- |
-| 0 | `command` | 1 B | 指令码（见下表），内部枚举未导出 |
-| 1–7 | `name` | 7 B | 发送方逻辑名，右侧空格补位（解析时 `TrimRight`）；最长 7 字节，不能含 `@` |
-| 8–11 | `counter` | 4 B | 发送方会话内单调递增 `uint32`（小端）；`bootstrap` 包固定为 0，会话包必须 ≥ 1 |
-| 12 | `flags` | 1 B | bit0 = bootstrap 标志；其余位必须为 0 |
-| 13–14 | `reserved` | 2 B | 必须为 0，否则按畸形包丢弃 |
-| 15… | `payload` | 变长 | 见上：session 包为 `密文||tag`；bootstrap 包为 `盐||密文||tag` |
+| 0–1 | `magic` | 2 B | 固定 `0xB7EC`；不是本协议的数据报直接丢弃 |
+| 2 | `version` | 1 B | 固定 `2`；版本不符按 `ErrVersionMismatch` 丢弃 |
+| 3 | `command` | 1 B | 指令码（见下表），内部枚举未导出 |
+| 4 | `flags` | 1 B | bit0 = bootstrap 握手包；bit1 = 分片消息；其余位必须为 0 |
+| 5–11 | `name` | 7 B | 发送方逻辑名，右侧空格补位（解析时 `TrimRight`）；最长 7 字节，不能含 `@` |
+| 12–15 | `counter` | 4 B | 发送方会话内单调递增 `uint32`；非握手包必须 ≥ 1，握手包固定为 0 |
+| 16–17 | `payloadLen` | 2 B | 包头之后的字节数（含 tag，bootstrap 包含 8 B 盐）；接收端要求它等于「数据报长度 − 30」，用于拦截截断/拼接包 |
+| 18–19 | `fragIndex` | 2 B | 分片下标，从 0 开始 |
+| 20–21 | `fragTotal` | 2 B | 分片总数，1 表示不分片；`fragTotal > 1` 时必须置 `flags` 的分片位，反之亦然 |
+| 22–29 | `msgID` | 8 B | 消息 ID（`uint64`）；整条消息及其重传保持不变；非握手包必须 ≥ 1，握手包固定为 0 |
 
-> 与 v0.0.3 的区别：旧包头中的 `sign`（7 B）已删除；不再有「明文签名」「DES-ECB」「Zlib 后紧接负载」的布局。**新旧线格式互不兼容**，旧包会被当作认证失败丢弃。
+- 握手包（connect / 连接应答）：`flags` bit0 置位，`counter = 0`、`msgID = 0`、`fragTotal = 1`，**不分片**。
+- 每个分片都是独立数据报：AAD 覆盖该片完整 30 字节包头（bootstrap 包再追加包头后的 8 字节盐）、独立 `counter`、独立 AEAD tag；同一消息的各分片共享同一 `msgID`。
+
+> 与 v0.0.3 的区别：旧版包头中的明文签名与 DES-ECB 均已移除；不再有「Zlib 后紧接负载」的布局。**新旧线格式互不兼容**，旧包会被当作认证失败/畸形包丢弃。
 
 **指令码**（线格式事实，常量本身未导出）：
 
@@ -192,19 +201,19 @@ func main() {
 | `0x4` | notice | 服务端下发通知（需要客户端 ACK） |
 | `0x5` | get | 请求-响应（双端都可发起） |
 
-**负载结构**（JSON 序列化，内部协议结构不导出；`[]byte` 字段会被 JSON 编码为 base64）：
+**负载结构**（JSON 序列化，内部协议结构不导出；`[]byte` 字段会被 JSON 编码为 base64；`msgID` 与分片信息已在包头，负载中不再重复）：
 
 | 负载 | 字段 |
 | --- | --- |
-| put | `label`、`id`（msgID）、`body` |
-| get | `label`、`id`、`param`、`data`（应答时携带） |
-| notice | `label`、`id`、`data` |
-| reply | `type`（应答的指令）、`id`、`state_code`、`handler_code`（Get 处理器首返回值）、`data` |
+| put | `label`、`body` |
+| get | `label`、`param`（请求参数；应答统一走 reply） |
+| notice | `label`、`data` |
+| reply | `type`（应答的指令）、`state_code`、`handler_code`（Get 处理器首返回值）、`data` |
 | connect 应答 | `session_salt`（8 字节服务端随机盐） |
 
-**完整数据报大小**：session 包 `15 + 16 + len(明文)`；bootstrap 包 `15 + 8 + 16 + len(明文)`。默认 `maxDatagram=1200` 时，session 明文负载上限 **1169 字节**，bootstrap 明文负载上限 **1161 字节**。超过上限在编码阶段直接返回 `ErrPacketTooLarge`，不会静默发送（修复 v0.0.3 的超长包静默发送缺陷）。
+**完整数据报大小**：session 包 `30 + 16 + len(明文分片)`；bootstrap 包 `30 + 8 + 16 + len(明文)`。默认 `maxDatagram=1200` 时，单个分片的明文上限为 `1200 − 30 − 16 = **1154 字节**`（bootstrap 额外 8 字节盐 → **1146 字节**）。单分片超限在编码阶段返回 `ErrPacketTooLarge`；整条消息超过 `maxMessage` 返回 `ErrMessageTooLarge`（二者都不会静默发送，修复 v0.0.3 的超长包静默发送缺陷），见「消息分片与重组」。
 
-**压缩**：负载先 JSON 序列化，再（默认开启）用 zlib `BestSpeed` 压缩，最后 AEAD。解压后上限 1 MiB（防 zip bomb）。压缩开关 **双端必须一致**，不一致会导致解包失败、连握手应答都无法解析。
+**压缩**：消息负载先 JSON 序列化，再（默认开启）用 zlib `BestSpeed` 压缩，然后按分片做 AEAD。解压后上限 1 MiB（防 zip bomb）。压缩开关 **双端必须一致**，不一致会导致解包失败、连握手应答都无法解析。
 
 ### 2. 密钥派生与 AEAD 参数
 
@@ -215,7 +224,7 @@ sessionKey   = HMAC-SHA256(psk, "beacon-tower/session-v1" || serverSalt)
 AES-256-GCM  key = 32 B，nonce = 12 B，tag = 16 B
 nonce        = counter(4B 大端) || salt(8B)
                session 包 salt 固定为会话盐；bootstrap 包 salt 为每包随机盐（并前置在负载中）
-AAD          = 完整 15 字节包头（bootstrap 包再追加 8 字节盐）
+AAD          = 完整 30 字节包头（bootstrap 包再追加包头后的 8 字节盐）
 ```
 
 - `secret` 至少 8 字节（`WithSecret` 校验），双端一致；内部 `SHA-256` 哈希后再用 `HMAC-SHA256` 派生，密钥长度固定 32 字节。
@@ -226,20 +235,22 @@ AAD          = 完整 15 字节包头（bootstrap 包再追加 8 字节盐）
 
 ```
 Client                                          Servers
-  |  Connect(bootstrap, counter=0, 负载=connectCode)  --->  用 bootstrapKey 解密，常数时间比较 connectCode
-  |                                                        生成 8B 随机 serverSalt，派生 sessionKey，登记会话
-  |  <---  Reply(bootstrap, counter=0, 负载={session_salt})  用 bootstrapKey 加密
+  |  Connect(bootstrap, counter=0, msgID=0, 不分片, 负载=connectCode)  --->  用 bootstrapKey 解密，常数时间比较 connectCode
+  |                                                            生成 8B 随机 serverSalt，派生 sessionKey，登记会话
+  |  <---  Reply(bootstrap, counter=0, msgID=0, 不分片, 负载={session_salt})  用 bootstrapKey 加密
   派生 sessionKey，Connected()=true
   |  Heartbeat(session)  ---------------------------->  刷新 lastSeen，回 Reply(heartbeat)
 ```
 
 - 双方通过预共享 `secret` 隐式互证：只有持有一致 `secret` 的对端才能生成可解密的 bootstrap 包。
+- 握手包**从不分片**（连接码很小，且解密前无法用会话密钥重组）。
 - 每次成功握手（含重连）都会生成新的 `serverSalt` → 新的 `sessionKey`，旧会话的包在新会话中不可用。
 - `connectCode` 错误或 `secret` 不一致时，服务端只累积认证失败计数、不回任何错误包；客户端持续按退避重试。详见「观测与排障」。
 
 ### 4. 重放防护
 
 - 每个会话维护 64 位滑动窗口（按 `counter` 计数）：`counter=0` 拒绝；窗口内重复的 `counter` 拒绝；落后窗口 ≥ 64 的包拒绝；窗口内未见过的乱序包接受并更新窗口。
+- 每个数据报（包括同一条消息的每个分片）各自占用一个 `counter`；会话包还要求包头 `msgID ≥ 1`（握手包为 0），同一消息的整条重传保持 `msgID` 不变，接收端重组与去重都以它为准。
 - 由于每次重连都会换会话盐/密钥，旧会话抓包无法在新会话重放。
 - 被拒绝的重放包计入 `Stats().Replays`，认证/格式失败计入 `Stats().AuthFailures`。
 
@@ -254,13 +265,13 @@ Client                                          Servers
 
 ### 1. C → S：Put（积压 + ACK + 在线重传 + 去重）
 
-1. `Put(label, data)` 先在本地完成编码与大小校验（超过单包上限立即返回 `ErrPacketTooLarge`）。
-2. 写入**实例级**积压队列（先入队成功才返回），若当前已连接则立即发送一次。
-3. 服务端收到 `put` 后按「客户端 name + msgID」去重：
-   - 首次收到：执行 `PutHandleFunc`，然后回 `Reply(put, id, state=0)` 作为 ACK；
-   - 重复收到（ACK 丢失后的重传、跨重连重放）：**不再执行业务**，只补发 ACK。
+1. `Put(label, data)` 先在本地完成编码与大小校验（编码后超过 `maxMessage` 或分片数超过 `maxFragments` 立即返回 `ErrMessageTooLarge`）。
+2. 写入**实例级**积压队列（先入队成功才返回），若当前已连接则立即发送一次；内容超过单个分片容量时自动分片，每片独立 AEAD 与 `counter`。
+3. 服务端收到 `put` 后按「客户端 name + 包头 msgID」去重（大消息在分片重组完成后才执行业务）：
+   - 首次收到：执行 `PutHandleFunc`，然后回 `Reply(put, msgID, state=0)` 作为 ACK（ACK 通过包头 msgID 关联，负载里不再带 ID）；
+   - 重复收到（ACK 丢失后的重传、跨重连重放）：**不再执行业务**，只补发 ACK；已处理过的大消息的重复分片也直接补 ACK，不再重组。
 4. 客户端收到 ACK 才从积压删除；服务端返回 `state=2`（如 label 未注册、handler panic）时客户端放弃该消息并记错误日志。
-5. 已连接但未 ACK 的消息由补发循环在线重传：每个 `heartbeat/2`（默认 2.5s，下限 50ms）扫描一次积压，跳过最近已发送的条目，每轮最多 `WithBacklogBatch` 条（默认 64），逐条发送。
+5. 已连接但未 ACK 的消息由**独立补发循环**在线重传：默认每 `WithDrainInterval`（50ms）扫描一轮积压，同一消息两次重传之间至少间隔 `heartbeat/2`（默认 2.5s，下限 50ms），每轮最多 `WithBacklogBatch` 条（默认 64），逐条发送（必要时重新分片）。补发节奏与心跳解耦，弱网恢复更快。
 
 > 语义是**至少一次（at-least-once）**：网络/重连可能让同一条消息到达多次，服务端 msgID 去重保证业务处理器不重复执行。去重窗口按客户端名称维护，默认 4096 个 msgID（见「已知限制」）。
 
@@ -275,19 +286,21 @@ Client                                          Servers
 ### 3. S → C：Notice（逐目标 ACK + 重试 + 部分成功明细）
 
 - `Notice(name, label, data, retry)` 面向指定 name 的**所有在线节点**（`name` 为空等价于名称 `"client"`）；`NoticeAll` 面向所有在线节点（任意 name）。
-- 同一条 Notice 使用同一个 msgID 逐个目标下发；客户端收到后**先回 ACK**，再按 msgID 去重执行 `NoticeHandleFunc`（重试不会重复执行业务）。未注册的 label 也会 ACK，只记录告警——因此 `Acked` 表示**送达**，不代表业务执行成功。
-- 服务端在单次调用内同步等待所有目标 ACK：每轮把未 ACK 的目标重发一遍，间隔 `RetryInterval`，最多重试 `MaxRetry` 次后返回结果。
+- 同一条 Notice 使用同一个包头 msgID 逐个目标下发（大负载自动分片）；客户端收到后**先回 ACK**（ACK 通过包头 msgID 关联，负载里不再带 ID），再按 msgID 去重执行 `NoticeHandleFunc`（重试不会重复执行业务）。未注册的 label 也会 ACK，只记录告警——因此 `Acked` 表示**送达**，不代表业务执行成功。
+- 服务端在单次调用内同步等待所有目标 ACK：每轮把未 ACK 的目标重发一遍，间隔 `RetryInterval`，最多重试 `MaxRetry` 次后返回结果。重传是**整条消息级**的（重发全部分片），客户端按 msgID 去重。
+- 单条 Notice 编码后超过 `maxMessage` 时直接返回 `ErrMessageTooLarge`（不发送）。
 - 返回值 `NoticeResult{Total, Acked, Failed}`，元素为 `name@addr`；部分失败返回 `ErrNoticePartial`，无任何目标返回 `ErrNotFound`。
 - 默认重试 3 次、间隔 200 ms（未全部 ACK 时最多等待约 800 ms 后返回）；可用 `WithNoticeRetry` 或每次调用的 `*NoticeRetry{MaxRetry, RetryInterval}` 覆盖。
 
 ### 4. Get（同步请求-响应）
 
 - 客户端 `Get` / `GetTimeout` 向服务端发起；服务端 `Get` / `GetAtIP` / `GetAtNameTimeOut` / `GetAtIPTimeOut` 向客户端发起。超时参数类型均为 `time.Duration`；`name` 为空等价于名称 `"client"`。
+- 请求与应答通过包头 msgID 关联（负载里不再带 ID）：响应方回 `reply` 时复用请求的 msgID。
 - 默认超时 `WithGetTimeout`（1500 ms）；超时返回 `ErrTimeout`，目标不在线返回 `ErrNotFound`，对端返回非 0 状态码返回 `ErrRemoteError`。
 - 客户端未建立会话时 `Get` **快速失败** `ErrNotConnected`（不再阻塞等超时）。
 - 服务端同名多节点时 `Get` 取其中一个（map 遍历顺序，等价随机）；`GetAtIP` 按客户端 IP 过滤。
 - 处理器返回的第一个 `int` 目前只出现在 `ErrRemoteError` 的错误文本中，未作为业务错误码返回（DX-03 计划项）。
-- Get 请求与应答同样受单包上限约束；方向不同时超限可能表现为直接错误或 `ErrTimeout`，请控制请求/应答大小。
+- Get 请求、应答以及 Put/Notice 的大负载都会自动分片与重组；单条消息编码后仍受 `maxMessage` 约束（默认 64 KiB）：超限的请求/应答不会发出——本地发起方通常返回 `ErrMessageTooLarge`，对端收到的是 `badReq` 状态（表现为 `ErrRemoteError`）。Get 本身不做整条重传：分片丢失或重组超时后最终表现为 `ErrTimeout`，需要调用方重试。
 
 ### 5. 心跳、状态机与重连
 
@@ -305,13 +318,45 @@ Client                                          Servers
 | --- | --- |
 | `NewServers(addr, port, opts...)` | 解析配置、校验参数、**绑定 UDP 端口**；不启动收发循环 |
 | `NewClient(host, opts...)` | 解析配置、校验参数、解析目标地址；不建立 socket |
-| `Start()` | `Servers` 启动收包/worker/时间轮；`Client` 建立 socket、加载积压、启动收包/发送 worker、心跳与补发循环。可重复调用 |
+| `Start()` | `Servers` 启动收包/worker/时间轮；`Client` 建立 socket、加载积压、启动收包/发送 worker、心跳以及积压补发循环。可重复调用 |
 | `Run()` | `Start() + Wait()`，阻塞直到 `Stop`；不接管信号、不 `os.Exit` |
 | `Wait()` | 等待所有内部循环退出（通常在 `Stop()` 之后调用） |
+| `WaitContext(ctx)` / `StopContext(ctx)` | 上述 `Wait`/`Stop` 的 `context` 版本：`ctx` 取消/到期返回 `ctx.Err()`；`StopContext` 提前返回时停止流程仍在后台继续完成 |
 | `Stop()` | 幂等优雅停止：关闭 socket、停止循环；`Client` 还会把未确认积压落盘；`Servers` 会唤醒阻塞中的 Get/Notice（返回 `ErrClosed`） |
 | `Stop()` 之后再 `Start()` | 返回 `ErrClosed` |
 
 > `Stop()` 之后不能再启动同一实例；需要重启请重新 `New`。SIGKILL 无法被捕获，宿主程序若要在退出时落盘，请自行监听信号并调用 `Stop()`。
+
+---
+
+## 消息分片与重组
+
+线格式 v2 支持把**单条消息**（JSON + 可选 zlib 编码后的完整负载）拆成多个数据报发送，接收端按包头 `msgID` 重组；业务代码不需要感知。握手包不分片。
+
+### 1. 发送侧
+
+- 单分片明文上限 `chunkSize = maxDatagram − 30 − 16`：默认 `maxDatagram=1200` → **1154 字节**（bootstrap 包再减 8 字节盐）。负载按 `ceil(len(payload)/chunkSize)` 切片，最后一片可更短。
+- 单条消息上限 `maxMessage`：默认 **64 KiB**，`WithMaxMessage` 可配 **1024 B – 1 MiB**；编码后超过上限返回 `ErrMessageTooLarge`。
+- 分片数上限 `maxFragments = ceil(maxMessage/chunkSize)`：默认 `ceil(65536/1154) = 57`；超过时同样返回 `ErrMessageTooLarge`。调大 `WithMaxMessage` 可提高单条容量，调大 `WithMaxDatagram` 可增大单分片、减少分片数（`maxDatagram` 取值 `[256, 9000]`，且 `maxDatagram − 46` 必须 ≥ 64）。
+- 每个分片都是独立的线格式数据报：独立 AEAD（AAD 覆盖该片完整 30 字节包头）、独立 `counter`、同一 `msgID`，携带 `fragIndex`/`fragTotal`（`fragTotal > 1` 时置分片 flag）。
+- 握手包（connect / 连接应答）**不分片**：`counter=0`、`msgID=0`、`fragTotal=1`。
+
+### 2. 接收与重组
+
+- 接收端按「对端会话 + `msgID`」把分片放入重组器；`fragTotal=1` 的消息不占用重组状态，直接完成。
+- 乱序分片按 `fragIndex` 拼接；重复分片（同 `msgID` + `fragIndex`，即使内容不同）**忽略**，不改变重组状态。
+- 未完成的重组组超过 `WithReassemblyTimeout`（默认 **5s**）被回收；`WithMaxAssemblies`（默认 **8**，范围 **1–64**）限制每个对端同时进行的重组组数；进行中组的总负载上限为 `2×maxMessage`（默认 128 KiB），超出时淘汰最旧的组。
+- 同一消息的分片字段必须一致：`fragTotal` 变化、`fragIndex >= fragTotal`、分片数超过 `maxFragments` 等按畸形包丢弃并计入 `Stats().PacketErrors`。
+- 重组完成后再解码（zlib → JSON）并分发；重连时清空未完成的重组状态。
+
+### 3. 丢片恢复
+
+- **没有逐分片的重传/请求**：某个分片丢失后，接收端只能等整条消息重传。
+  - `Put`：客户端积压未确认，补发循环重发整条消息（同一 `msgID`，重新分片）；服务端按 `msgID` 去重，业务只执行一次。
+  - `Notice`：服务端按未 ACK 目标重试整条消息；客户端按 `msgID` 去重。
+  - `Get`：请求/应答不做自动重传，分片丢失或重组超时后表现为 `ErrTimeout`，由调用方决定是否重试。
+- 代价是弱网下可能重复传输已经到达的分片（重复带宽），换取协议简单、无需分片级 ACK。
+- 极端弱网下若在 `WithReassemblyTimeout` 内凑不齐，整条消息会被丢弃：`Put`/`Notice` 依赖下一次整条重传，`Get` 依赖上层重试。
 
 ---
 
@@ -325,6 +370,7 @@ Client                                          Servers
 | --- | --- |
 | `NewServers(addr string, port int, opts ...Option) (*Servers, error)` | `addr` 为空按 `0.0.0.0` 处理 |
 | `Start() error` / `Run() error` / `Wait()` / `Stop() error` | 生命周期 |
+| `WaitContext(ctx context.Context) error` / `StopContext(ctx context.Context) error` | 带 `context` 的 `Wait`/`Stop`：`ctx` 取消/到期返回 `ctx.Err()`；`StopContext` 提前返回时停止流程在后台继续完成 |
 | `PutHandleFunc(label string, fn ServersPutFunc) error` | `ServersPutFunc = func(s *Servers, c *ClientInfo, body []byte)` |
 | `GetHandleFunc(label string, fn ServersGetFunc) error` | `ServersGetFunc = func(s *Servers, param []byte) (int, []byte)` |
 | `Get(label, name string, param []byte) ([]byte, error)` | 向指定 name 的一个在线客户端发起 Get |
@@ -344,6 +390,7 @@ Client                                          Servers
 | --- | --- |
 | `NewClient(host string, opts ...Option) (*Client, error)` | `host` 为 `"ip:port"`，构造时解析 |
 | `Start() error` / `Run() error` / `Wait()` / `Stop() error` | 生命周期 |
+| `WaitContext(ctx context.Context) error` / `StopContext(ctx context.Context) error` | 带 `context` 的 `Wait`/`Stop`：`ctx` 取消/到期返回 `ctx.Err()` |
 | `Put(label string, data []byte) error` | 先入积压；未连接时也可入队（返回 nil），超长/积压满/实例已停止才报错 |
 | `Get(label string, param []byte) ([]byte, error)` | 默认超时；未连接快速失败 |
 | `GetTimeout(label string, param []byte, timeout time.Duration) ([]byte, error)` | 指定超时 |
@@ -367,13 +414,15 @@ Client                                          Servers
 
 ### 错误哨兵
 
-公开 API 会返回且可判定的错误：
+公开 API 会返回且可判定的错误（`ErrVersionMismatch` 为接收路径内部判定，一并列出便于排障）：
 
 | 错误 | 典型来源 |
 | --- | --- |
 | `ErrInvalidArgument` | 参数非法（空 label、nil handler、超时区间、配置值越界等） |
 | `ErrInvalidName` / `ErrInvalidSecret` / `ErrInvalidConnectCode` | `WithName` / `WithSecret` / `WithConnectCode` 校验失败 |
-| `ErrPacketTooLarge` | `Put` 或编码后的数据报超过 `maxDatagram` |
+| `ErrPacketTooLarge` | 单个数据报（分片）编码后超过 `maxDatagram` |
+| `ErrMessageTooLarge` | 单条消息编码后超过 `maxMessage`，或分片数超过 `maxFragments`（`Put`/`Get`/`Notice` 等发送路径） |
+| `ErrVersionMismatch` | 收到的数据报版本字段不是 2（接收路径内部判定，计入 `PacketErrors`，不会从公开 API 返回） |
 | `ErrHandlerExists` | 同一实例重复注册相同 label 的处理器 |
 | `ErrNotConnected` | 客户端未建立会话时调用 `Get` |
 | `ErrTimeout` | `Get` 等待应答超时 |
@@ -383,7 +432,7 @@ Client                                          Servers
 | `ErrClosed` | 实例已停止 / 停止后调用 `Start` / 等待中被停止 |
 | `ErrBacklogFull` / `ErrBacklogClosed` / `ErrPersistence` | `Put` 时积压满（纯内存模式）、积压已关闭、落盘失败 |
 
-`udp/errors.go` 中还导出了内部/预留哨兵：`ErrMalformedPacket`、`ErrAuthFailed`、`ErrUnknownCommand`、`ErrEmptyPayload`、`ErrNotStarted`。正常调用路径不会返回它们，分别用于内部包解析/认证失败分类与未来扩展；认证、重放、格式错误都计入 `Stats()`，不会把底层细节泄露给调用方。
+`udp/errors.go` 中还导出了内部/预留哨兵：`ErrMalformedPacket`、`ErrAuthFailed`、`ErrUnknownCommand`、`ErrEmptyPayload`、`ErrNotStarted`。正常 API 调用路径不会返回它们，分别用于内部包解析/认证失败分类与未来扩展；认证、重放、格式错误都计入 `Stats()`，不会把底层细节泄露给调用方。
 
 ---
 
@@ -397,7 +446,10 @@ Client                                          Servers
 | `WithConnectCode(code)` | 两端 | `"c"` | 非空；双端一致；默认值仅供开发 |
 | `WithSecret(secret)` | 两端 | `"12345678"` | ≥ 8 字节；双端一致；经 KDF 派生 AES-256 密钥 |
 | `WithLogger(l)` | 两端 | stderr 文本日志（info 级） | 传 `NopLogger()` 静默；可自定义实现 |
-| `WithMaxDatagram(n)` | 两端 | `1200` | 取值范围 `[256, 9000]`；含 15 B 头与 16 B tag |
+| `WithMaxDatagram(n)` | 两端 | `1200` | 取值范围 `[256, 9000]`；含 30 B 头与 16 B tag（bootstrap 包另加 8 B 盐）；决定单分片明文上限 `n − 46` |
+| `WithMaxMessage(n)` | 两端 | `65536`（64 KiB） | 单条消息（编码后）上限，取值范围 `[1024, 1048576]`（1 KiB–1 MiB）；超出返回 `ErrMessageTooLarge` |
+| `WithReassemblyTimeout(d)` | 两端 | `5s` | 未凑齐的分片组超过该时长即回收；必须 > 0 |
+| `WithMaxAssemblies(n)` | 两端 | `8` | 每个对端同时进行的重组组数上限，范围 `[1, 64]` |
 | `WithCompression(enabled)` | 两端 | `true` | zlib `BestSpeed`；双端必须一致 |
 | `WithWorkers(n)` | 两端 | 自动 `min(2×GOMAXPROCS, 32)`，下限 2 | 收包 worker 数；显式传必须 > 0 |
 | `WithQueueDepth(n)` | 两端 | `1024` | 收包任务队列；≥ 16；队列满丢弃并计入 `PacketsDropped` |
@@ -410,10 +462,11 @@ Client                                          Servers
 | `WithBacklogMemMax(n)` | 客户端 | `10000` | 内存积压上限（条） |
 | `WithBacklogBatch(n)` | 客户端 | `64` | 每次补发/落盘批大小；> `backlogMemMax` 时自动收敛到上限 |
 | `WithBacklogFileMax(n)` | 客户端 | `0`（不限） | 积压文件字节上限，超限返回 `ErrPersistence` |
+| `WithDrainInterval(d)` | 客户端 | `50ms` | 积压补发扫描节奏（与心跳解耦，越小恢复越快）；< 5ms 时启动自动收敛到 5ms |
 | `WithReconnectBackoff(min, max)` | 客户端 | `500ms` / `10s` | 断线重连指数退避区间 |
 | `WithIDNode(node)` | 两端 | 自动分配 | `0..1023`；多进程共用同一后端时用于避免 ID 冲突 |
 
-启动时还有几项自动修正：`Servers` 的 `onlineTimeout < 2×heartbeat` 会放大到 `2.5×heartbeat`；`queueDepth < workers` 会放大到 `workers×2`；`backlogBatch > backlogMemMax` 会收敛到上限。这些规则以 [udp/config.go](./udp/config.go) 的 `applyOptions` 为准。
+启动时还有几项自动修正：`Servers` 的 `onlineTimeout < 2×heartbeat` 会放大到 `2.5×heartbeat`；`queueDepth < workers` 会放大到 `workers×2`；`backlogBatch > backlogMemMax` 会收敛到上限；`drainInterval < 5ms` 会提到 `5ms`。分片参数在构造时推导：`chunkSize = maxDatagram − 30 − 16`（默认 1154 B，且必须 ≥ 64 B），`maxFragments = ceil(maxMessage/chunkSize)`（默认 57）。这些规则以 [udp/config.go](./udp/config.go) 的 `applyOptions` 为准。
 
 ---
 
@@ -444,10 +497,11 @@ Client                                          Servers
 | --- | --- | --- |
 | `Connected()` 一直为 false | `connectCode`/`secret` 不一致；端口/防火墙；服务端未启动 | 服务端 `Stats().AuthFailures` 是否增长；客户端成功握手时会打印 info 日志；`Start()` 已立即发起 `Connect`，持续为 false 通常是凭据/网络问题 |
 | `Get` 立即返回 `ErrNotConnected` | 会话尚未建立 | 等待 `Connected()` 为 true；或调小 `WithHeartbeat` |
-| `Put` 返回 `ErrPacketTooLarge` | 编码（JSON + base64 + 可选 zlib）后超过 `maxDatagram-31` | 缩短 body、调大 `WithMaxDatagram`（双端一致）；注意关闭压缩时随机二进制上限反而更小 |
+| `Put`/发送返回 `ErrMessageTooLarge` / `ErrPacketTooLarge` | 编码（JSON + base64 + 可选 zlib）后超过 `maxMessage`（默认 64 KiB）、分片数超限，或单个分片超过 `maxDatagram` | 缩短 body；调大 `WithMaxMessage` / `WithMaxDatagram`（双端一致）；单条超过 64 KiB 建议业务层拆分 |
+| 大消息偶发收不到、`Stats().PacketErrors` 增长 | 分片丢失后重组超时（默认 5s）整条被丢弃；或双端分片参数不一致 | 开 debug 日志看「分片重组失败」；`Put`/`Notice` 靠整条重传补齐，`Get` 需调用方重试；确认双端 `maxMessage`/`maxDatagram`/压缩开关一致 |
 | 数据未送达且积压不降 | 服务端未 ACK：label 未注册（客户端会打印「服务端拒绝 Put」并放弃该消息）、连接中断、服务端队列满 | 看服务端 `OnLineTable` 与 `Stats`，开启 debug 日志 |
-| 服务端 `Get` 返回 `ErrTimeout` | 客户端不在线、客户端未注册对应 Get 处理器、应答过大 | 检查在线表与客户端 debug 日志 |
-| `Notice` 返回 `ErrNoticePartial` | 部分节点在重试上限内未 ACK（离线、丢包或下发过大） | 查看 `NoticeResult.Failed` 中的 `name@addr` |
+| 服务端 `Get` 返回 `ErrTimeout` | 客户端不在线、客户端未注册对应 Get 处理器、大应答分片丢失/重组超时 | 检查在线表与客户端 debug 日志；必要时调用方重试；确认 `maxMessage` 足够容纳应答 |
+| `Notice` 返回 `ErrNoticePartial` | 部分节点在重试上限内未 ACK（离线、丢包或大消息分片未凑齐） | 查看 `NoticeResult.Failed` 中的 `name@addr`；必要时调大重试次数/重组超时 |
 | `Replays` 持续增长 | 网络重复包/攻击，或抓包重放 | 检查网络；少量增长通常来自重复数据报 |
 | 进程退出后积压丢失 | 未调用 `Stop()`（SIGKILL 无法捕获） | 宿主程序监听退出信号并调用 `Stop()`；或依赖服务端去重保证重放不重复执行 |
 
@@ -455,7 +509,7 @@ Client                                          Servers
 
 ## 已知限制
 
-1. **不支持自动分包**：单条消息（Put body、Get 请求/应答、Notice data）都必须装进一个 UDP 数据报。默认 `maxDatagram=1200` 时编码后负载上限 1169 字节；业务 `[]byte` 会经 JSON base64 包裹，随机二进制实测上限约 1.0–1.1 KB（压缩默认开启）、约 840 字节（关闭压缩，label 1–7 字节），具体随内容压缩率浮动。可压缩文本收益更大，解压后上限 1 MiB。更大的数据请在业务层拆分发送。
+1. **单条消息上限**：支持自动分片与重组，但单条消息（编码后）仍受 `maxMessage` 约束（默认 64 KiB，可配 1 KiB–1 MiB；zlib 解压后另有 1 MiB 上限）。业务 `[]byte` 会经 JSON base64 包裹，随机二进制实际可承载的数据量略小于该上限；更大的数据请在业务层拆分发送。分片丢失没有逐片重传，只靠整条消息重传恢复（`Put`/`Notice` 自动，`Get` 需调用方重试），可能带来重复带宽；极端弱网下重组超时（默认 5s）会丢弃整条消息，由上层重传。去重窗口固定 4096 个 msgID，超出窗口的旧重放可能重复执行业务（见下一条）。
 2. **压缩开关双端必须一致**：不一致会导致解包失败，连握手应答都无法解析。
 3. **至少一次语义，不保证「恰好一次」**：重复消息可能到达；「业务不重复执行」依赖服务端去重窗口（每客户端名称 4096 个 msgID，超出窗口的旧重放可能被再次执行）和客户端 Notice 去重窗口（4096）。积压内已确认 ID 集合上限 8192，重启后旧确认记录可能被重放，同样由服务端去重兜底。
 4. **不保证顺序**：积压是 FIFO，但在线重传与网络乱序可能让同一 label 的消息乱序到达，业务侧如需顺序请自行排序或拆 label。
@@ -468,7 +522,7 @@ Client                                          Servers
 11. **`Get` 处理器返回的 `int` 未作为业务错误码透出**：非 0 只会让调用方拿到 `ErrRemoteError`，具体值仅在错误文本中（DX-03 计划项）。
 12. **`_examples/` 已过期**：仍是 v0.0.3 API，不能编译运行，将在 v0.3 重写并由 CI 校验；当前不要参考。
 13. **TCP 未实现**：[tcp/](./tcp) 目前仅有版本文件，README 不再承诺「规划中」的 TCP 能力，是否保留目录待 v0.4 决策。
-14. **未实现的能力**（PLAN 中列出的后续版本项）：自动分片重组、顺序语义、事件 Hook、IP/name 黑白名单与限速、密钥轮换、`Context` 化 API、Prometheus/expvar 指标示例等。
+14. **未实现的能力**（PLAN 中列出的后续版本项）：顺序语义、事件 Hook、IP/name 黑白名单与限速、密钥轮换、其余 API 的 `Context` 化、Prometheus/expvar 指标示例等。
 
 ---
 
@@ -478,27 +532,30 @@ Client                                          Servers
 
 | 变更类别 | v0.0.3 | v0.1.0 |
 | --- | --- | --- |
-| 线格式 | 15 B 头含明文 `sign` 7 B；DES-ECB 加密；建议负载 < 533 B，超长仅告警 | 15 B 头为 `cmd/name/counter/flags/reserved`；AES-256-GCM；超长直接返回 `ErrPacketTooLarge`；单包明文上限 `maxDatagram-31` |
+| 线格式 | 旧版明文签名头（DES-ECB 加密）；建议负载很小，超长仅告警 | **30 B 头**（`magic/version/command/flags/name/counter/payloadLen/fragIndex/fragTotal/msgID`）；AES-256-GCM，完整头作 AAD；单分片超 `maxDatagram` 返回 `ErrPacketTooLarge` |
+| 消息分片 | 无：单条消息必须装进一个数据报（实际约 1 KB 量级），超长仅告警 | 自动分片 + 按包头 `msgID` 重组；单条消息默认 ≤ 64 KiB（可配至 1 MiB）；丢片靠整条消息重传与 msgID 去重补齐 |
 | 安全模型 | `math/rand` 签名、固定密钥 DES-ECB、连接码/密钥可能进日志 | `crypto/rand`、`SHA-256`→`HMAC` KDF、握手会话盐、每包 counter + 64 位重放窗口；凭据不落日志 |
 | 构造与配置 | `NewServers(addr, port, SetServersConf(name, code, secret))`；`NewClient(host, SetClientConf(...))` | 统一为函数式 `Option`：`WithName` / `WithConnectCode` / `WithSecret` / `WithHeartbeat` / `WithMaxDatagram` / `WithBacklogDir` 等（见配置表） |
 | 生命周期 | `Run()` 永久阻塞并接管 SIGTERM/SIGINT、内部 `os.Exit`；无 `Stop()` | `Start()` / `Run()` / `Wait()` / `Stop()`（幂等）；停止后 `Start` 返回 `ErrClosed`；不接管信号 |
-| `Put` 返回值 | 无返回值 | 返回 `error`（超长 `ErrPacketTooLarge`、积压满 `ErrBacklogFull`、已关闭 `ErrClosed`） |
+| `Put` 返回值 | 无返回值 | 返回 `error`（超长 `ErrMessageTooLarge`、积压满 `ErrBacklogFull`、已关闭 `ErrClosed`） |
 | `Get` 未连接行为 | 阻塞到超时 | 立即返回 `ErrNotConnected` |
 | `Get` 超时参数 | `int` 毫秒 | `time.Duration`；默认超时 1000 ms → **1500 ms** |
 | 处理器注册 | `PutHandleFunc` / `GetHandleFunc` / `NoticeHandleFunc` 无返回值，重复注册覆盖或 panic | 返回 `error`；重复注册 `ErrHandlerExists`；handler panic 被恢复并计错 |
 | `Notice` / `NoticeAll` | `Notice` 返回 `(string, error)`，`NoticeAll` 无返回值；`SetNoticeRetry(max int, timer int)` | 返回 `(NoticeResult, error)`；重试用 `WithNoticeRetry` 或 `NoticeRetry{MaxRetry, RetryInterval}`；逐目标 ACK、部分成功明细 |
 | 积压 | 包级全局 `sync.Map`；超过 10000 条自动落盘；退出落盘；启动扫描当前目录 `*.udb` | 实例级队列；**必须显式配置 `WithBacklogDir` 才会落盘**；文件固定为 `name.udb`；记录带长度与 CRC32；启动只读自己的文件 |
-| 积压相关 API | `SendBacklog()` / `BacklogLoad()` 等导出函数 | 已移除；补发自动进行（心跳半周期在线重传 + 重连/重启加载） |
+| 积压相关 API | `SendBacklog()` / `BacklogLoad()` 等导出函数 | 已移除；补发自动进行（独立补发循环在线重传 + 重连/重启加载） |
 | 全局状态 / 多实例 | `signMap`、`backlog`、`GetDataMap`、`NoticeDataMap` 为包级全局，多实例互相污染 | 无包级全局状态，同进程多实例安全；相应全局符号已移除 |
 | 在线表 | 键为 `name@ip`，同 IP 同名节点折叠；`ClientDiscard` 会删同名全部连接 | 键为 `name@addr`（含端口），同名多节点独立管理；超时只剔除对应节点 |
 | 心跳/断线 | 心跳前把 `state` 置 0，回包丢失即停摆 5s；写失败不重连 | 显式状态机；`Start` 立即握手；连续 3 次心跳无回应或写失败即重连（指数退避可配）；默认心跳 5s、在线超时 12s |
-| 超长包 | 静默发送并被截断/丢弃 | 编码阶段返回 `ErrPacketTooLarge`，不发送 |
+| 超长包 | 静默发送并被截断/丢弃 | 单分片超 `maxDatagram` 返回 `ErrPacketTooLarge`，整条消息超 `maxMessage` 返回 `ErrMessageTooLarge`，均不发送 |
 | 日志 | 包级 `udp.Info` / `udp.Error` / `SetLogFile` / `CloseLog` | 实例级 `Logger` 注入（`WithLogger`、`NewTextLogger`、`NewDebugLogger`、`NopLogger`），默认 stderr |
 | 导出面 | `PacketEncoder`、`PacketDecrypt`、`DesECBEncrypt/Decrypt`、`Sign*`、`ObjToByte`、`ByteToObj`、`ID64`、`GetDataMap`、`NoticeDataMap` 等 | 均已移除/不导出；协议细节收敛为内部实现，对外只保留本文档列出的 API |
 | 默认通知重试 | 10 次 / 100 ms | 3 次 / 200 ms |
 | 默认 Get 超时 | 1000 ms | 1500 ms |
 
 迁移步骤建议：① 先升级服务端并同时升级所有客户端（或灰度期间双端口并行部署两套实例）；② 把所有 `SetServersConf`/`SetClientConf` 改为 `Option`；③ 去掉对 `Run()` 阻塞与信号的依赖，改由宿主调用 `Start`/`Stop`；④ 检查所有 `Put`/`Get`/处理器注册的返回值并处理 `error`；⑤ 需要断线补发的客户端显式配置 `WithBacklogDir`，并按「客户端名称唯一 + 目录隔离」规划文件名；⑥ 更新 `connectCode` / `secret` 为真实凭据。
+
+> 本版同时包含原计划 v0.2 的 REL-05/REL-06（线格式 v2 + 消息分片重组），因此任何按旧方案（短明文头）构建的中间版本也**无法互通**：双端必须一起升级到本版，没有兼容开关。
 
 ---
 
@@ -508,12 +565,14 @@ Client                                          Servers
 | --- | --- |
 | v0.0.1 | UDP 协议基础实现、示例 |
 | v0.0.2 | 打包发布、`Put` 回调增加 `ClientInfo` |
-| v0.0.3 | 旧稳定版：15 B 头含明文签名、DES-ECB、包级全局状态（本次重构的基线） |
-| **v0.1.0（当前代码）** | **「可信」重构**：AEAD 线格式、会话盐握手、防重放、实例隔离、`Start/Wait/Stop` 生命周期、错误返回、实例级积压与持久化、msgID 去重、在线重传、逐目标 ACK 的 Notice、`Option` 配置、Logger 注入、`Stats`/在线表。`udp/version.go` 返回 `v0.1.0` |
+| v0.0.3 | 旧稳定版：明文签名头、DES-ECB、包级全局状态（本次重构的基线） |
+| **v0.1.0（当前代码）** | **「可信」重构**：AEAD 线格式 v2（30 B 包头，msgID/分片字段在包头）、会话盐握手、防重放、消息分片与重组（原计划 v0.2 的 REL-05/REL-06 提前并入）、实例隔离、`Start/Wait/Stop` 生命周期（含 `WaitContext`/`StopContext`）、错误返回、实例级积压与持久化（独立补发循环）、msgID 去重、逐目标 ACK 的 Notice、`Option` 配置、Logger 注入、`Stats`/在线表。`udp/version.go` 返回 `v0.1.0` |
 
 > 子模块尚未打 `udp/v0.1.0` 之类的 tag（仓库现有 tag 为 `v0.0.1`–`v0.0.3`），tag 策略见 [PLAN.md](./PLAN.md) ENG-05。
+>
+> REL-05/REL-06 原为 v0.2 计划内容，已随 v0.1.0 一并交付；因此 v0.1.0 的线格式是带分片字段的 v2，而不是早期设计中的短明文头版本。
 
-后续规划（详见 [PLAN.md](./PLAN.md) §6）：v0.2「实用可靠」自动分片与顺序语义等；v0.3「好用」API 收口、示例重写（届时 `_examples/` 恢复可用）；v0.4「规模」性能与长期稳定性；v1.0 API 冻结。TCP 的实现/移除待 v0.4 决策。
+后续规划（详见 [PLAN.md](./PLAN.md) §6）：v0.2「实用可靠」的顺序语义等（自动分片/重组已提前在 v0.1.0 交付）；v0.3「好用」API 收口、示例重写（届时 `_examples/` 恢复可用）；v0.4「规模」性能与长期稳定性；v1.0 API 冻结。TCP 的实现/移除待 v0.4 决策。
 
 ---
 
@@ -522,13 +581,14 @@ Client                                          Servers
 ```
 beacon-tower/
 ├── udp/                       # UDP 协议实现（独立 Go module）
-│   ├── config.go              # Option、默认值与启动期自动修正
+│   ├── config.go              # Option、默认值（含分片/重组参数）与启动期自动修正
 │   ├── errors.go              # 对外可判定的错误哨兵
 │   ├── log.go                 # Logger 接口与默认实现
 │   ├── types.go               # ClientInfo / ClientConnInfo / NoticeResult / Stats 等公共类型
-│   ├── commandCode.go         # 指令码、flags/reserved/尺寸常量
-│   ├── wire.go                # 15B 包头、KDF、AES-256-GCM、重放窗口
-│   ├── protocol.go            # 负载 JSON + zlib 编解码（含解压上限）
+│   ├── commandCode.go         # 指令码、30B 包头布局与尺寸常量
+│   ├── wire.go                # 30B 包头编解码、KDF、AES-256-GCM、重放窗口
+│   ├── protocol.go            # 消息负载编解码（JSON + zlib）与分片切分
+│   ├── assembler.go           # 按 msgID 的分片重组器（超时/并发组数/内存上限）
 │   ├── id.go                  # 雪花 ID 生成器（实例级）
 │   ├── client.go              # 客户端：状态机、心跳/重连、Put/Get/Notice
 │   ├── servers.go             # 服务端：worker pool、会话表、去重、Notice/Get
@@ -554,7 +614,7 @@ go test ./... -count=1 -timeout 300s
 go test -bench . -benchmem -run '^$' ./...
 ```
 
-弱网/重连/去重场景的集成用例在 [udp/integration_test.go](./udp/integration_test.go)，线格式/重放窗口用例在 [udp/wire_test.go](./udp/wire_test.go)，积压恢复用例在 [udp/backlog_test.go](./udp/backlog_test.go)。当前 v0.1 的性能基线、覆盖率与缺陷修复验证见 [docs/bench-baseline.md](./docs/bench-baseline.md)（含 v0.0.3 对比数据）。
+弱网/重连/去重场景的集成用例在 [udp/integration_test.go](./udp/integration_test.go)，线格式/重放窗口用例在 [udp/wire_test.go](./udp/wire_test.go)，积压恢复用例在 [udp/backlog_test.go](./udp/backlog_test.go)，分片端到端与重组器用例分别在 [udp/fragmentation_test.go](./udp/fragmentation_test.go)、[udp/assembler_test.go](./udp/assembler_test.go)。当前 v0.1 的性能基线、覆盖率与缺陷修复验证见 [docs/bench-baseline.md](./docs/bench-baseline.md)（含 v0.0.3 对比数据）。
 
 ## License
 

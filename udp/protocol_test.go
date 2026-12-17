@@ -11,9 +11,9 @@ import (
 
 func TestPayloadRoundTripCompression(t *testing.T) {
 	payloads := []putPayload{
-		{Label: "put", ID: 1, Body: nil},
-		{Label: "put", ID: 2, Body: []byte("hello")},
-		{Label: "put", ID: 3, Body: bytes.Repeat([]byte("0123456789"), 100)},
+		{Label: "put", Body: nil},
+		{Label: "put", Body: []byte("hello")},
+		{Label: "put", Body: bytes.Repeat([]byte("0123456789"), 100)},
 	}
 	for _, compress := range []bool{true, false} {
 		for _, want := range payloads {
@@ -25,7 +25,7 @@ func TestPayloadRoundTripCompression(t *testing.T) {
 			if err := decodePayload(data, compress, &got); err != nil {
 				t.Fatalf("decodePayload(compress=%v): %v", compress, err)
 			}
-			if got.Label != want.Label || got.ID != want.ID || !bytes.Equal(got.Body, want.Body) {
+			if got.Label != want.Label || !bytes.Equal(got.Body, want.Body) {
 				t.Fatalf("roundtrip mismatch (compress=%v): got %+v want %+v", compress, got, want)
 			}
 		}
@@ -33,7 +33,7 @@ func TestPayloadRoundTripCompression(t *testing.T) {
 }
 
 func TestPayloadDecodeRejectsCorruption(t *testing.T) {
-	valid, err := encodePayload(putPayload{Label: "a", ID: 1, Body: []byte("x")}, true)
+	valid, err := encodePayload(putPayload{Label: "a", Body: []byte("x")}, true)
 	if err != nil {
 		t.Fatalf("encodePayload: %v", err)
 	}
@@ -41,7 +41,7 @@ func TestPayloadDecodeRejectsCorruption(t *testing.T) {
 		t.Logf("追加尾字节后仍解码成功（zlib 容错，可接受）: %v", err)
 	}
 
-	raw, err := encodePayload(putPayload{Label: "a", ID: 1}, false)
+	raw, err := encodePayload(putPayload{Label: "a"}, false)
 	if err != nil {
 		t.Fatalf("encodePayload: %v", err)
 	}
@@ -76,7 +76,7 @@ func TestDecompressBombLimit(t *testing.T) {
 
 func TestPayloadCodecConcurrent(t *testing.T) {
 	body := bytes.Repeat([]byte("concurrent-codec-"), 16)
-	want := putPayload{Label: "p", ID: 42, Body: body}
+	want := putPayload{Label: "p", Body: body}
 	encoded, err := encodePayload(want, true)
 	if err != nil {
 		t.Fatalf("encodePayload: %v", err)
@@ -95,7 +95,7 @@ func TestPayloadCodecConcurrent(t *testing.T) {
 					errCh <- err
 					return
 				}
-				if got.ID != want.ID || !bytes.Equal(got.Body, want.Body) {
+				if got.Label != want.Label || !bytes.Equal(got.Body, want.Body) {
 					errCh <- ErrInvalidArgument
 					return
 				}
@@ -117,15 +117,15 @@ func TestPayloadCodecConcurrent(t *testing.T) {
 func TestPayloadStructRoundTrip(t *testing.T) {
 	for _, compress := range []bool{true, false} {
 		var gp getPayload
-		if err := roundTripPayload(getPayload{Label: "g", ID: 7, Param: []byte("p")}, &gp, compress); err != nil {
+		if err := roundTripPayload(getPayload{Label: "g", Param: []byte("p")}, &gp, compress); err != nil {
 			t.Fatalf("getPayload roundtrip(compress=%v): %v", compress, err)
 		}
 		var n noticePayload
-		if err := roundTripPayload(noticePayload{Label: "n", ID: 8, Data: []byte("d")}, &n, compress); err != nil {
+		if err := roundTripPayload(noticePayload{Label: "n", Data: []byte("d")}, &n, compress); err != nil {
 			t.Fatalf("noticePayload roundtrip(compress=%v): %v", compress, err)
 		}
 		var r replyPayload
-		if err := roundTripPayload(replyPayload{Type: uint8(commandGet), ID: 9, HandlerCode: 3, Data: []byte("r")}, &r, compress); err != nil {
+		if err := roundTripPayload(replyPayload{Type: uint8(commandGet), HandlerCode: 3, Data: []byte("r")}, &r, compress); err != nil {
 			t.Fatalf("replyPayload roundtrip(compress=%v): %v", compress, err)
 		}
 		var cr connectReplyPayload
@@ -141,4 +141,39 @@ func roundTripPayload(in, out interface{}, compress bool) error {
 		return err
 	}
 	return decodePayload(enc, compress, out)
+}
+
+func TestSplitMessageSlices(t *testing.T) {
+	payload := bytes.Repeat([]byte{1, 2, 3, 4, 5}, 100) // 500 字节
+	chunks := splitMessageSlices(payload, 128)
+	if len(chunks) != 4 {
+		t.Fatalf("分片数 = %d，期望 4", len(chunks))
+	}
+	var rebuilt []byte
+	for i, ch := range chunks {
+		if i < 3 && len(ch) != 128 {
+			t.Fatalf("分片 %d 长度 = %d，期望 128", i, len(ch))
+		}
+		rebuilt = append(rebuilt, ch...)
+	}
+	if !bytes.Equal(rebuilt, payload) {
+		t.Fatal("分片拼接后与原负载不一致")
+	}
+
+	// 整除边界不应产生空尾片。
+	exact := splitMessageSlices(bytes.Repeat([]byte("a"), 256), 128)
+	if len(exact) != 2 || len(exact[0]) != 128 || len(exact[1]) != 128 {
+		t.Fatalf("整除边界分片异常: %d 片", len(exact))
+	}
+
+	empty := splitMessageSlices(nil, 128)
+	if len(empty) != 1 || len(empty[0]) != 0 {
+		t.Fatalf("空负载应返回 1 个空分片，实际 %d 片", len(empty))
+	}
+
+	// chunkSize<=0 时按 1 处理（防御性）。
+	tiny := splitMessageSlices([]byte("abc"), 0)
+	if len(tiny) != 3 {
+		t.Fatalf("chunkSize=0 应按 1 切片，实际 %d 片", len(tiny))
+	}
 }

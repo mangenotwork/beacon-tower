@@ -36,34 +36,37 @@ go test -cover ./... -count=1                  # 覆盖率
 | `config_test.go` | Option 校验、handler 重复注册返回错误、超长 Put 快速失败、client 积压实例隔离、Start/Stop 生命周期、未连接 Get 快速失败 |
 | `integration_test.go` | 基础四类交互、同进程多客户端隔离、确定性丢包在线重传、ACK 丢失去重、Notice 重试去重、服务端重启自动重连、停机积压落盘后恢复补发 |
 | `bench_test.go` | AEAD 封解、负载编解码、ID、积压、端到端吞吐 |
-| `fuzz_test.go` | `FuzzOpenPacketSession` / `FuzzOpenPacketBootstrap` / `FuzzDecodePayload`（CI nightly 运行） |
+| `fragmentation_test.go` | 40KB 大消息 Put/Get/Notice 自动分片+重组一致性、丢首个分片后整条重传补齐 |
+| `assembler_test.go` | 分片重组器：乱序/重复/缺片/超时/容量淘汰/64KiB 60 片/并发恰好一次 complete |
 | `internal/testproxy/` | 弱网代理（丢包/延迟/抖动/乱序/复制 + 按方向确定性丢弃），12 个用例 |
 
-覆盖率（`go test -cover ./...`）：`udp` **73.5%**，`internal/testproxy` **88.5%**。
+覆盖率（`go test -cover ./...`）：`udp` **72.6%**，`internal/testproxy` **88.5%**。
 未覆盖主要集中在少量日志/错误分支；目标 ≥80% 留在后续补测。
 
 ## 2. 微基准（本机单次，`-benchtime=1s`）
 
 | 基准 | ns/op | 内存/op | allocs/op |
 | --- | --- | --- | --- |
-| `SealOpenPacket`（256B 负载，AES-256-GCM 封+解） | 1,091 | 3,168 B | 10 |
-| `EncodePayload/64B`（JSON+zlib 池化） | 7,574 | 536 B | 5 |
-| `EncodePayload/512B` | 15,107 | 3,239 B | 7 |
-| `DecodePayload/512B` | 17,434 | 43,128 B | 21 |
-| `IDGenerator` | 17.45 | 0 B | 0 |
-| `BacklogAddDel` | 246.6 | 253 B | 3 |
-| `BacklogPending64` | 1,466 | 3,712 B | 65 |
-| `EndToEndPut`（Put→服务端 handler） | 33,446 | 165,813 B | 80 |
+| `SealOpenPacket`（256B 负载，AES-256-GCM 封+解，30B 头） | 1,144 | 3,256 B | 11 |
+| `EncodePayload/64B`（JSON+zlib 池化） | 6,839 | 809 B | 6 |
+| `EncodePayload/512B` | 12,179 | 3,315 B | 7 |
+| `DecodePayload/512B` | 15,785 | 43,128 B | 21 |
+| `IDGenerator` | 17.71 | 0 B | 0 |
+| `BacklogAddDel` | 231.1 | 253 B | 3 |
+| `BacklogPending64` | 1,437 | 3,712 B | 65 |
+| `EndToEndPut`（Put→服务端 handler） | 30,439 | 139,440 B | 77 |
 
 ## 3. 端到端与可靠性（测试观测值）
 
 | 场景 | v0.1 实测 | v0.0.3 基线 |
 | --- | --- | --- |
-| 单客户端 Put 吞吐 | **29,918 put/s** | 2,419 put/s |
+| 单客户端 Put 吞吐 | **32,855 put/s** | 2,419 put/s |
 | 首个 Put 被确定性丢弃 → 补发送达 | **≈100ms** | 4.79s |
 | ACK 丢失后服务端 handler 执行次数 | **1 次**（msgID 去重） | 2 次（重复业务） |
 | Notice ACK 丢失重试后客户端 handler | **1 次** | 无去重（可能重复） |
 | 服务端重启 → 客户端自动重连并继续上报 | **≈0.31s** | 依赖 5s 心跳补发，且旧实现会把 state 置 0 停摆 |
+| 40KB 大消息 Put/Get/Notice（自动分片+重组） | 全部通过（内容逐字节一致） | 不支持 >533B |
+| 大消息丢掉首个分片 → 整条重传补齐 | **≈100ms** | 不适用 |
 | 两个 client 同进程隔离 | 通过（各自积压/会话/统计独立） | 互相偷发/确认对方积压 |
 | ID 生成 | 20 万次突发全唯一 | 10 万次并发仅 11 个唯一 |
 
@@ -98,15 +101,38 @@ go test -cover ./... -count=1                  # 覆盖率
 | ID 10 万次并发 | 11 个唯一值 |
 | 覆盖率 | 71.5%（含集成） |
 
-## 6. 已知限制（本轮未修，已排入后续版本）
+## 6. REL-05 / REL-06 验证（线格式 v2 + 分片重组）
 
-- **无自动分包**：单条消息负载上限 ≈ `maxDatagram - 15 - 16`（默认 1200 → 压缩后约 1169B），大包需业务拆分（PLAN REL-06，v0.2）。
+**线格式 v2 包头（30B）**：magic 2B（0xB7EC）| version 1B（2）| cmd 1B | flags 1B（bootstrap/fragmented）| name 7B | counter 4B | payloadLen 2B | fragIndex 2B | fragTotal 2B | msgID 8B。AEAD 仍为 AES-256-GCM，nonce=`be32(counter)||8B 盐`，AAD 覆盖完整 30B 头（bootstrap 追加 8B 盐）。`payloadLen` 与数据报实际长度逐包校验，magic/version/flags/分片字段/msgID/counter 全部先校验再解密。
+
+**分片能力**：
+
+| 项 | 值 |
+| --- | --- |
+| 单条消息上限 `maxMessage` | 默认 64KiB（`WithMaxMessage`，范围 [1024,1MiB]） |
+| 单分片明文上限 | `maxDatagram - 30 - 16`（默认 1154B；bootstrap 再减 8B 盐） |
+| 默认单条最大分片数 | `ceil(64KiB / 1154) = 57` |
+| 重组超时 | `WithReassemblyTimeout`，默认 5s |
+| 每对端并发重组组数 | `WithMaxAssemblies`，默认 8（范围 1..64） |
+| 重组内存上限 | 2×maxMessage（超过按最旧淘汰） |
+| 超限错误 | `ErrMessageTooLarge`（整条消息）/ `ErrPacketTooLarge`（单数据报） |
+
+**验证**：
+- `assembler_test.go`：乱序/重复/缺片/超时/容量淘汰/64KiB 60 片/并发恰好一次 complete；
+- `fragmentation_test.go`：40KB 随机体 Put/Get/Notice 端到端分片重组、内容逐字节一致；确定性丢首个分片后 ≈100ms 由整条重传补齐；
+- `wire_test.go`：30B 头字段往返、分片头往返、魔数/版本/长度/flags/分片字段校验、AAD 篡改全部拒绝、错误不泄漏凭据。
+
+**代价与取舍**：分片各自带 16B AEAD tag（64KiB 消息约 +0.9KB 开销）；分片丢失不做逐片重传，而由整条消息重传补齐（带宽放大但实现简单、与现有去重/积压机制一致）；重组超时丢弃整条消息，由上层（Put 积压重传 / Notice 重试）恢复。
+
+## 7. 已知限制（后续版本）
+
+- **单条消息仍受 maxMessage 约束**：默认 64KiB（解压后上限 1MiB），更大的数据需业务层拆分；分片丢失恢复依赖整条重传，极端弱网下会被放大带宽。
 - **解压仍有分配热点**：`DecodePayload` 每条约 43KB 分配（zlib reader 未池化），后续可优化。
-- **`_examples/` 仍是 v0.0.3 API**：v0.3 按新 API 重写后再纳入 CI 编译门禁。
+- **`_examples/` 仍是旧 API**：v0.3 按新 API 重写后再纳入 CI 编译门禁。
 - **子模块 tag 尚未打**：`udp/v0.1.0` 需要单独发布流程（PLAN ENG-05）。
 - **CI 尚未真跑**：本地 Windows 无 cgo，`-race` 与三平台矩阵需首次 push 验证。
 
-## 7. 如何更新本文件
+## 8. 如何更新本文件
 
 - 性能相关改动合并后重跑 §0 命令，用同表格式更新，并在 PR 描述引用。
 - 数字只做同机前后对比；跨机比较无意义。

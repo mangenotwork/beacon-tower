@@ -116,4 +116,12 @@ func (d *dedupSet) mark(id int64) bool {
 	return false
 }
 
+// has 只查询是否出现过，不写入集合（用于分片重复预判）。
+func (d *dedupSet) has(id int64) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, ok := d.seen[id]
+	return ok
+}
+
 const dedupWindowSize = 4096

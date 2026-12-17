@@ -1,12 +1,12 @@
 package udp
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,11 +14,13 @@ import (
 
 // Servers 是 UDP 服务端实例。
 //
-// 与 v0.0.3 的关键区别（PLAN.md C1/C3/C4/C6/C8）：
+// 与 v0.0.3 的关键区别（PLAN.md C1/C3/C4/C6/C8/C9/C10/C12）：
 //   - 所有连接/在线状态都在实例内，由 RWMutex 保护，没有包级全局 map；
 //   - 收包由固定 worker pool 处理（带队列上限与丢弃计数），不再每包一个 goroutine；
 //   - Start/Wait/Stop 生命周期可嵌入宿主程序，不再接管信号、不再 os.Exit；
-//   - Notice 按 msgID 逐目标确认，支持部分成功、并发扇出、不会泄漏 goroutine。
+//   - 线格式 v2：msgID/分片信息在包头，负载按 maxMessage 自动分片发送，
+//     接收端按 msgID 重组（REL-05/REL-06）；
+//   - Notice 按 msgID 逐目标确认，支持部分成功、并发扇出，无 goroutine 泄漏。
 type Servers struct {
 	addr string
 	port int
@@ -39,8 +41,8 @@ type Servers struct {
 	getHandles map[string]ServersGetFunc
 
 	reqMu   sync.Mutex
-	gets    map[int64]*serverGetPending
-	notices map[int64]*noticePendingState
+	gets    map[uint64]*serverGetPending
+	notices map[uint64]*noticePendingState
 
 	// dedups 按客户端名称维护 msgID 去重集合：断线重连（新 session）后仍能识别重复投递。
 	dedupMu sync.Mutex
@@ -96,14 +98,34 @@ func newBaseSession(key wireKey) *baseSession {
 	return &baseSession{key: key, recv: newReplayWindow()}
 }
 
-// seal 用会话密钥封包；发送计数器在会话内单调递增（重放防护的另一半）。
-func (b *baseSession) seal(cmd commandCode, name string, payload []byte, maxDatagram int) ([]byte, error) {
+// sealMessage 用会话密钥封一个消息分片；发送计数器在会话内单调递增（重放防护的另一半）。
+func (b *baseSession) sealMessage(cmd commandCode, name string, msgID uint64,
+	fragIndex, fragTotal uint16, payload []byte, maxDatagram int) ([]byte, error) {
 	b.mu.Lock()
 	b.sendCounter++
 	counter := b.sendCounter
 	key := b.key
 	b.mu.Unlock()
-	return sealPacket(key, false, cmd, name, counter, payload, maxDatagram)
+	return sealPacket(key, wireMeta{
+		Command:   cmd,
+		Name:      name,
+		Counter:   counter,
+		MsgID:     msgID,
+		FragIndex: fragIndex,
+		FragTotal: fragTotal,
+	}, payload, maxDatagram)
+}
+
+// sealBootstrapMessage 封一个握手包（bootstrap 密钥、counter 0、msgID 0、不分片）。
+func sealBootstrapMessage(key wireKey, cmd commandCode, name string, payload []byte, maxDatagram int) ([]byte, error) {
+	return sealPacket(key, wireMeta{
+		Command:   cmd,
+		Name:      name,
+		MsgID:     0,
+		FragIndex: 0,
+		FragTotal: 1,
+		Bootstrap: true,
+	}, payload, maxDatagram)
 }
 
 type serverSession struct {
@@ -113,14 +135,16 @@ type serverSession struct {
 	udpAddr  *net.UDPAddr
 	name     string
 	lastSeen int64 // UnixNano，原子读写
+	asm      *assembler
 }
 
-func newServerSession(addr *net.UDPAddr, name string, key wireKey) *serverSession {
+func newServerSession(addr *net.UDPAddr, name string, key wireKey, asmCfg assemblyConfig) *serverSession {
 	ss := &serverSession{
 		baseSession: newBaseSession(key),
 		addr:        addr.String(),
 		udpAddr:     cloneUDPAddr(addr),
 		name:        name,
+		asm:         newAssembler(asmCfg),
 	}
 	atomic.StoreInt64(&ss.lastSeen, time.Now().UnixNano())
 	return ss
@@ -161,16 +185,13 @@ func NewServers(addr string, port int, opts ...Option) (*Servers, error) {
 		names:      make(map[string]map[string]*serverSession),
 		putHandles: make(map[string]ServersPutFunc),
 		getHandles: make(map[string]ServersGetFunc),
-		gets:       make(map[int64]*serverGetPending),
-		notices:    make(map[int64]*noticePendingState),
+		gets:       make(map[uint64]*serverGetPending),
+		notices:    make(map[uint64]*noticePendingState),
 		dedups:     make(map[string]*dedupSet),
 		stopCh:     make(chan struct{}),
 	}
 	s.jobCh = make(chan *serverJob, cfg.queueDepth)
-	s.bufPool.New = func() interface{} {
-		buf := make([]byte, cfg.maxDatagram)
-		return buf
-	}
+	s.bufPool.New = func() interface{} { return make([]byte, cfg.maxDatagram) }
 
 	udpAddr := &net.UDPAddr{IP: net.ParseIP(addr), Port: port}
 	s.conn, err = net.ListenUDP("udp", udpAddr)
@@ -181,8 +202,8 @@ func NewServers(addr string, port int, opts ...Option) (*Servers, error) {
 	if cfg.connectCode == defaultConnectCode && cfg.secret == defaultSecret {
 		logger.Warnf("使用默认连接码/密钥（不安全），生产环境请通过 WithConnectCode / WithSecret 配置；日志不会打印凭据")
 	}
-	logger.Infof("服务端已监听 %s（name=%q, workers=%d, maxDatagram=%d）",
-		s.conn.LocalAddr().String(), cfg.name, cfg.workers, cfg.maxDatagram)
+	logger.Infof("服务端已监听 %s（name=%q, workers=%d, maxDatagram=%d, maxMessage=%d, chunk=%d）",
+		s.conn.LocalAddr().String(), cfg.name, cfg.workers, cfg.maxDatagram, cfg.maxMessage, cfg.chunkSize)
 	return s, nil
 }
 
@@ -229,8 +250,22 @@ func (s *Servers) Run() error {
 // Wait 阻塞直到收发循环全部退出（通常在 Stop 之后调用）。
 func (s *Servers) Wait() { s.wg.Wait() }
 
-// Stop 优雅停止：唤醒阻塞中的 Get/Notice、关闭 socket、停止 worker 与时间轮。
-// 幂等，可重复调用。
+// WaitContext 带取消的 Wait：ctx 取消时返回 ctx.Err()，实例仍在后台继续停止流程。
+func (s *Servers) WaitContext(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		s.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Stop 优雅停止：唤醒阻塞中的 Get/Notice、关闭 socket、停止 worker 与时间轮。幂等。
 func (s *Servers) Stop() error {
 	s.stopOnce.Do(func() {
 		s.lifeMu.Lock()
@@ -246,6 +281,18 @@ func (s *Servers) Stop() error {
 		s.wg.Wait()
 	})
 	return s.stopErr
+}
+
+// StopContext 带超时/取消的 Stop：ctx 到期返回 ctx.Err()，实例仍会在后台完成停止。
+func (s *Servers) StopContext(ctx context.Context) error {
+	done := make(chan error, 1)
+	go func() { done <- s.Stop() }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Stats 返回实例统计快照。
@@ -310,7 +357,6 @@ func (s *Servers) readLoop() {
 		case s.jobCh <- job:
 			buf = s.bufPool.Get().([]byte)
 		default:
-			// 队列已满：丢弃并计数（UDP 语义下允许丢包，绝不无界堆积）。
 			s.ctr.addDropped()
 			s.bufPool.Put(buf)
 			buf = s.bufPool.Get().([]byte)
@@ -334,17 +380,18 @@ func (s *Servers) scanLoop() {
 		select {
 		case <-s.stopCh:
 			return
-		case <-ticker.C:
-			s.expireSessions()
+		case now := <-ticker.C:
+			s.expireSessions(now)
 		}
 	}
 }
 
-func (s *Servers) expireSessions() {
-	cutoff := time.Now().Add(-s.cfg.onlineTimeout)
+func (s *Servers) expireSessions(now time.Time) {
+	cutoff := now.Add(-s.cfg.onlineTimeout)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for addr, ss := range s.sessions {
+		ss.asm.prune(now)
 		if ss.lastSeenTime().Before(cutoff) {
 			s.removeSessionLocked(addr, ss)
 			s.log.Debugf("客户端超时离线: name=%q addr=%s", ss.name, ss.addr)
@@ -368,22 +415,28 @@ func (s *Servers) sessionOf(addr string) *serverSession {
 	return s.sessions[addr]
 }
 
+func (s *Servers) assemblyConfig() assemblyConfig {
+	return assemblyConfig{
+		Timeout:      s.cfg.reassemblyTimeout,
+		MaxStates:    s.cfg.maxAssemblies,
+		MaxBytes:     int64(s.cfg.maxMessage) * 2,
+		MaxFragments: s.cfg.maxFragments,
+	}
+}
+
 // handleJob 解码并分发一个数据报。所有共享状态访问都在锁/原子操作内。
 func (s *Servers) handleJob(job *serverJob) {
-	if job.n < wireHeaderSize {
+	cmd, bootstrap, err := peekWireHeader(job.buf, job.n)
+	if err != nil {
 		s.ctr.addError()
 		return
 	}
-	data := job.buf[:job.n]
-	cmd := commandCode(data[0])
-	bootstrap := data[12]&wireFlagBootstrap != 0
-
 	if bootstrap {
 		if cmd != commandConnect {
 			s.ctr.addError()
 			return
 		}
-		s.handleConnect(job)
+		s.handleConnect(job, cmd)
 		return
 	}
 
@@ -392,9 +445,13 @@ func (s *Servers) handleJob(job *serverJob) {
 		s.ctr.addAuthFail()
 		return
 	}
-	pkt, err := openPacket(ss.key, false, data, job.n)
+	pkt, err := openPacket(ss.key, false, job.buf[:job.n], job.n)
 	if err != nil {
-		s.ctr.addAuthFail()
+		if errors.Is(err, ErrAuthFailed) {
+			s.ctr.addAuthFail()
+		} else {
+			s.ctr.addError()
+		}
 		return
 	}
 	if pkt.Command != cmd {
@@ -405,32 +462,53 @@ func (s *Servers) handleJob(job *serverJob) {
 		s.ctr.addReplay()
 		return
 	}
-	name := strings.TrimRight(pkt.Name, " ")
-	if name != ss.name {
+	if pkt.Name != ss.name {
 		s.ctr.addAuthFail()
 		return
 	}
 	ss.touch()
 
+	if pkt.FragTotal > 1 {
+		// 已处理过该消息的重复分片（ACK 丢失后的整条重传）：直接补 ACK，不再重组。
+		if pkt.Command == commandPut && s.dedupHas(ss.name, int64(pkt.MsgID)) {
+			s.replyCode(ss, commandPut, pkt.MsgID, stateCodeOK)
+			return
+		}
+		complete, assembled, aerr := ss.asm.add(pkt.MsgID, pkt.FragIndex, pkt.FragTotal, pkt.Data, time.Now())
+		if aerr != nil {
+			s.ctr.addError()
+			s.log.Debugf("分片重组失败: name=%q msgID=%d err=%v", ss.name, pkt.MsgID, aerr)
+			return
+		}
+		if !complete {
+			return
+		}
+		pkt.Data = assembled
+	}
+
 	switch pkt.Command {
 	case commandHeartbeat:
-		s.handleHeartbeat(ss)
+		s.handleHeartbeat(ss, pkt.MsgID)
 	case commandPut:
-		s.handlePut(ss, pkt.Data, job.n)
+		s.handlePut(ss, pkt.MsgID, pkt.Data, job.n)
 	case commandGet:
-		s.handleGetRequest(ss, pkt.Data)
+		s.handleGetRequest(ss, pkt.MsgID, pkt.Data)
 	case commandReply:
-		s.handleReply(ss, job.addr, pkt.Data)
+		s.handleReply(ss, job.addr, pkt.MsgID, pkt.Data)
 	default:
 		s.ctr.addError()
 	}
 }
 
-func (s *Servers) handleConnect(job *serverJob) {
-	bootstrap := bootstrapKeyFromSecret(s.cfg.secret)
-	pkt, err := openPacket(bootstrap, true, job.buf[:job.n], job.n)
+func (s *Servers) handleConnect(job *serverJob, cmd commandCode) {
+	bootKey := bootstrapKeyFromSecret(s.cfg.secret)
+	pkt, err := openPacket(bootKey, true, job.buf[:job.n], job.n)
 	if err != nil {
 		s.ctr.addAuthFail()
+		return
+	}
+	if pkt.Command != cmd {
+		s.ctr.addError()
 		return
 	}
 	code := string(pkt.Data)
@@ -438,7 +516,7 @@ func (s *Servers) handleConnect(job *serverJob) {
 		s.ctr.addAuthFail()
 		return
 	}
-	name := strings.TrimRight(pkt.Name, " ")
+	name := pkt.Name
 	if name == "" {
 		s.ctr.addError()
 		return
@@ -457,7 +535,7 @@ func (s *Servers) handleConnect(job *serverJob) {
 		return
 	}
 
-	ss := newServerSession(job.addr, name, key)
+	ss := newServerSession(job.addr, name, key, s.assemblyConfig())
 	s.mu.Lock()
 	if old, ok := s.sessions[ss.addr]; ok {
 		s.removeSessionLocked(ss.addr, old)
@@ -478,7 +556,7 @@ func (s *Servers) handleConnect(job *serverJob) {
 		s.log.Errorf("编码连接应答失败: %v", err)
 		return
 	}
-	wire, err := sealPacket(bootstrap, true, commandReply, s.cfg.name, 0, payload, s.cfg.maxDatagram)
+	wire, err := sealBootstrapMessage(bootKey, commandReply, s.cfg.name, payload, s.cfg.maxDatagram)
 	if err != nil {
 		s.ctr.addError()
 		s.log.Errorf("封连接应答失败: %v", err)
@@ -492,6 +570,17 @@ func (s *Servers) handleConnect(job *serverJob) {
 	s.ctr.addSent()
 }
 
+func (s *Servers) dedupHas(name string, id int64) bool {
+	s.dedupMu.Lock()
+	d := s.dedups[name]
+	if d == nil {
+		d = newDedupSet(dedupWindowSize)
+		s.dedups[name] = d
+	}
+	s.dedupMu.Unlock()
+	return d.has(id)
+}
+
 func (s *Servers) markSeen(name string, id int64) bool {
 	s.dedupMu.Lock()
 	d := s.dedups[name]
@@ -503,33 +592,33 @@ func (s *Servers) markSeen(name string, id int64) bool {
 	return d.mark(id)
 }
 
-func (s *Servers) handleHeartbeat(ss *serverSession) {
+func (s *Servers) handleHeartbeat(ss *serverSession, msgID uint64) {
 	payload, err := encodePayload(replyPayload{Type: uint8(commandHeartbeat), StateCode: stateCodeOK}, s.cfg.compression)
 	if err != nil {
 		s.ctr.addError()
 		return
 	}
-	if err := s.writeSession(ss, commandReply, payload); err != nil {
+	if err := s.writeMessage(ss, commandReply, msgID, payload); err != nil {
 		s.ctr.addError()
 	}
 }
 
-func (s *Servers) handlePut(ss *serverSession, data []byte, packetSize int) {
+func (s *Servers) handlePut(ss *serverSession, msgID uint64, data []byte, packetSize int) {
 	var req putPayload
 	if err := decodePayload(data, s.cfg.compression, &req); err != nil {
 		s.ctr.addError()
-		s.replyCode(ss, commandPut, 0, stateCodeBadReq)
+		s.replyCode(ss, commandPut, msgID, stateCodeBadReq)
 		return
 	}
-	if req.Label == "" || req.ID == 0 {
+	if req.Label == "" {
 		s.ctr.addError()
-		s.replyCode(ss, commandPut, req.ID, stateCodeBadReq)
+		s.replyCode(ss, commandPut, msgID, stateCodeBadReq)
 		return
 	}
 
-	if s.markSeen(ss.name, req.ID) {
-		// 重复投递（ACK 丢失后的重传，含跨 reconnect 的重传）：不再执行业务处理器，只补发 ACK。
-		s.replyCode(ss, commandPut, req.ID, stateCodeOK)
+	if s.markSeen(ss.name, int64(msgID)) {
+		// 重复投递（ACK 丢失后的重传）：不再执行业务处理器，只补发 ACK。
+		s.replyCode(ss, commandPut, msgID, stateCodeOK)
 		return
 	}
 
@@ -538,7 +627,7 @@ func (s *Servers) handlePut(ss *serverSession, data []byte, packetSize int) {
 	s.handleMu.RUnlock()
 	if !ok {
 		s.log.Warnf("收到未注册的 put label=%q（客户端会按 badReq 丢弃该消息）", req.Label)
-		s.replyCode(ss, commandPut, req.ID, stateCodeBadReq)
+		s.replyCode(ss, commandPut, msgID, stateCodeBadReq)
 		return
 	}
 
@@ -550,10 +639,10 @@ func (s *Servers) handlePut(ss *serverSession, data []byte, packetSize int) {
 	}
 	panicked := s.callPutHandler(fn, info, req.Body)
 	if panicked {
-		s.replyCode(ss, commandPut, req.ID, stateCodeBadReq)
+		s.replyCode(ss, commandPut, msgID, stateCodeBadReq)
 		return
 	}
-	s.replyCode(ss, commandPut, req.ID, stateCodeOK)
+	s.replyCode(ss, commandPut, msgID, stateCodeOK)
 }
 
 func (s *Servers) callPutHandler(fn ServersPutFunc, info *ClientInfo, body []byte) (panicked bool) {
@@ -568,16 +657,16 @@ func (s *Servers) callPutHandler(fn ServersPutFunc, info *ClientInfo, body []byt
 	return false
 }
 
-func (s *Servers) handleGetRequest(ss *serverSession, data []byte) {
+func (s *Servers) handleGetRequest(ss *serverSession, msgID uint64, data []byte) {
 	var req getPayload
 	if err := decodePayload(data, s.cfg.compression, &req); err != nil {
 		s.ctr.addError()
-		s.replyCode(ss, commandGet, 0, stateCodeBadReq)
+		s.replyCode(ss, commandGet, msgID, stateCodeBadReq)
 		return
 	}
-	if req.Label == "" || req.ID == 0 {
+	if req.Label == "" {
 		s.ctr.addError()
-		s.replyCode(ss, commandGet, req.ID, stateCodeBadReq)
+		s.replyCode(ss, commandGet, msgID, stateCodeBadReq)
 		return
 	}
 
@@ -586,11 +675,11 @@ func (s *Servers) handleGetRequest(ss *serverSession, data []byte) {
 	s.handleMu.RUnlock()
 	if !ok {
 		s.log.Warnf("收到未注册的 get label=%q", req.Label)
-		s.replyCode(ss, commandGet, req.ID, stateCodeBadReq)
+		s.replyCode(ss, commandGet, msgID, stateCodeBadReq)
 		return
 	}
 
-	resp := replyPayload{Type: uint8(commandGet), ID: req.ID, StateCode: stateCodeOK}
+	resp := replyPayload{Type: uint8(commandGet), StateCode: stateCodeOK}
 	panicked := false
 	func() {
 		defer func() {
@@ -603,7 +692,8 @@ func (s *Servers) handleGetRequest(ss *serverSession, data []byte) {
 		resp.HandlerCode, resp.Data = fn(s, req.Param)
 	}()
 	if panicked {
-		resp = replyPayload{Type: uint8(commandGet), ID: req.ID, StateCode: stateCodeBadReq}
+		s.replyCode(ss, commandGet, msgID, stateCodeBadReq)
+		return
 	}
 	payload, err := encodePayload(resp, s.cfg.compression)
 	if err != nil {
@@ -611,12 +701,17 @@ func (s *Servers) handleGetRequest(ss *serverSession, data []byte) {
 		s.log.Errorf("编码 get 应答失败: %v", err)
 		return
 	}
-	if err := s.writeSession(ss, commandReply, payload); err != nil {
+	if len(payload) > s.cfg.maxMessage {
+		s.log.Warnf("get 应答超过 maxMessage（%d>%d），返回 badReq", len(payload), s.cfg.maxMessage)
+		s.replyCode(ss, commandGet, msgID, stateCodeBadReq)
+		return
+	}
+	if err := s.writeMessage(ss, commandReply, msgID, payload); err != nil {
 		s.ctr.addError()
 	}
 }
 
-func (s *Servers) handleReply(ss *serverSession, addr *net.UDPAddr, data []byte) {
+func (s *Servers) handleReply(ss *serverSession, addr *net.UDPAddr, msgID uint64, data []byte) {
 	var rep replyPayload
 	if err := decodePayload(data, s.cfg.compression, &rep); err != nil {
 		s.ctr.addError()
@@ -625,7 +720,7 @@ func (s *Servers) handleReply(ss *serverSession, addr *net.UDPAddr, data []byte)
 	switch commandCode(rep.Type) {
 	case commandGet:
 		s.reqMu.Lock()
-		pending, ok := s.gets[rep.ID]
+		pending, ok := s.gets[msgID]
 		s.reqMu.Unlock()
 		if !ok {
 			return
@@ -638,7 +733,7 @@ func (s *Servers) handleReply(ss *serverSession, addr *net.UDPAddr, data []byte)
 		}
 	case commandNotice:
 		s.reqMu.Lock()
-		notice, ok := s.notices[rep.ID]
+		notice, ok := s.notices[msgID]
 		s.reqMu.Unlock()
 		if !ok {
 			return
@@ -649,26 +744,38 @@ func (s *Servers) handleReply(ss *serverSession, addr *net.UDPAddr, data []byte)
 	}
 }
 
-func (s *Servers) replyCode(ss *serverSession, cmd commandCode, id int64, state uint8) {
-	payload, err := encodePayload(replyPayload{Type: uint8(cmd), ID: id, StateCode: state}, s.cfg.compression)
+func (s *Servers) replyCode(ss *serverSession, cmd commandCode, msgID uint64, state uint8) {
+	payload, err := encodePayload(replyPayload{Type: uint8(cmd), StateCode: state}, s.cfg.compression)
 	if err != nil {
 		s.ctr.addError()
 		return
 	}
-	if err := s.writeSession(ss, commandReply, payload); err != nil {
+	if err := s.writeMessage(ss, commandReply, msgID, payload); err != nil {
 		s.ctr.addError()
 	}
 }
 
-func (s *Servers) writeSession(ss *serverSession, cmd commandCode, payload []byte) error {
-	wire, err := ss.seal(cmd, s.cfg.name, payload, s.cfg.maxDatagram)
-	if err != nil {
-		return fmt.Errorf("封会话包失败: %w", err)
+// writeMessage 把一个完整消息按 chunkSize 分片、逐片 AEAD 封装并发送。
+// 单条消息超过 maxMessage 或分片数超过 maxFragments 时返回 ErrMessageTooLarge。
+func (s *Servers) writeMessage(ss *serverSession, cmd commandCode, msgID uint64, payload []byte) error {
+	if len(payload) > s.cfg.maxMessage {
+		return fmt.Errorf("%w: %d > %d", ErrMessageTooLarge, len(payload), s.cfg.maxMessage)
 	}
-	if _, err := s.conn.WriteToUDP(wire, ss.udpAddr); err != nil {
-		return fmt.Errorf("发送会话包失败: %w", err)
+	chunks := splitMessageSlices(payload, s.cfg.chunkSize)
+	if len(chunks) > s.cfg.maxFragments {
+		return fmt.Errorf("%w: 分片数 %d 超过上限 %d", ErrMessageTooLarge, len(chunks), s.cfg.maxFragments)
 	}
-	s.ctr.addSent()
+	total := uint16(len(chunks))
+	for i, chunk := range chunks {
+		wire, err := ss.sealMessage(cmd, s.cfg.name, msgID, uint16(i), total, chunk, s.cfg.maxDatagram)
+		if err != nil {
+			return fmt.Errorf("封会话包失败: %w", err)
+		}
+		if _, err := s.conn.WriteToUDP(wire, ss.udpAddr); err != nil {
+			return fmt.Errorf("发送会话包失败: %w", err)
+		}
+		s.ctr.addSent()
+	}
 	return nil
 }
 
@@ -713,10 +820,13 @@ func (s *Servers) get(timeout time.Duration, label, name, ip string, param []byt
 	}
 	ss := targets[0]
 
-	id := s.ids.nextID()
-	payload, err := encodePayload(getPayload{Label: label, ID: id, Param: param}, s.cfg.compression)
+	id := uint64(s.ids.nextID())
+	payload, err := encodePayload(getPayload{Label: label, Param: param}, s.cfg.compression)
 	if err != nil {
 		return nil, err
+	}
+	if len(payload) > s.cfg.maxMessage {
+		return nil, fmt.Errorf("%w: get 请求 %d > %d", ErrMessageTooLarge, len(payload), s.cfg.maxMessage)
 	}
 
 	pending := &serverGetPending{ch: make(chan serverGetResult, 1)}
@@ -729,7 +839,7 @@ func (s *Servers) get(timeout time.Duration, label, name, ip string, param []byt
 		s.reqMu.Unlock()
 	}()
 
-	if err := s.writeSession(ss, commandGet, payload); err != nil {
+	if err := s.writeMessage(ss, commandGet, id, payload); err != nil {
 		return nil, err
 	}
 
@@ -814,10 +924,13 @@ func (s *Servers) noticeTargets(targets []*serverSession, label string, data []b
 		}
 	}
 
-	id := s.ids.nextID()
-	payload, err := encodePayload(noticePayload{Label: label, ID: id, Data: data}, s.cfg.compression)
+	id := uint64(s.ids.nextID())
+	payload, err := encodePayload(noticePayload{Label: label, Data: data}, s.cfg.compression)
 	if err != nil {
 		return NoticeResult{}, err
+	}
+	if len(payload) > s.cfg.maxMessage {
+		return NoticeResult{}, fmt.Errorf("%w: notice 内容 %d > %d", ErrMessageTooLarge, len(payload), s.cfg.maxMessage)
 	}
 
 	pending := newNoticePendingState(targets)
@@ -835,7 +948,7 @@ func (s *Servers) noticeTargets(targets []*serverSession, label string, data []b
 			if pending.isAcked(ss.addr) {
 				continue
 			}
-			if err := s.writeSession(ss, commandNotice, payload); err != nil {
+			if err := s.writeMessage(ss, commandNotice, id, payload); err != nil {
 				s.ctr.addError()
 				s.log.Debugf("notice 下发失败: name=%q addr=%s err=%v", ss.name, ss.addr, err)
 			}

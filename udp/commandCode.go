@@ -1,14 +1,13 @@
 package udp
 
-// commandCode 是线格式中的 1 字节指令类型。
-// 指令码属于内部协议细节，不对外导出（PLAN.md C13）。
+// commandCode 是线格式中的 1 字节指令类型（内部协议细节，不导出，PLAN.md C13）。
 type commandCode uint8
 
 const (
 	commandConnect   commandCode = 0x0 // 首次连接，携带连接码
 	commandPut       commandCode = 0x1 // 客户端上报数据（需要服务端 ACK）
 	commandReply     commandCode = 0x2 // 应答包：ACK / Get 响应 / 连接应答
-	commandHeartbeat commandCode = 0x3 // 心跳（保活 + 会话确认）
+	commandHeartbeat commandCode = 0x3 // 心跳（保活）
 	commandNotice    commandCode = 0x4 // 服务端下发通知（需要客户端 ACK）
 	commandGet       commandCode = 0x5 // 请求-响应（双端可发起）
 )
@@ -39,19 +38,30 @@ const (
 	stateCodeBadReq   uint8 = 2 // 请求格式或业务层错误
 )
 
-// 包头内的 flags 位定义。包头固定 15 字节：
+// 线格式 v2（PLAN.md REL-05）：包头固定 30 字节。
 //
-//	0        : command
-//	1..7     : name（7 字节，空格补位）
-//	8..11    : counter（uint32 小端，发送方单调递增；握手包固定 0）
-//	12       : flags（bit0 = bootstrap 握手包）
-//	13..14   : reserved（必须为 0）
-//	15..     : 负载（bootstrap 包以 8 字节随机盐开头，然后是 AEAD 密文+16 字节 tag）
+//	偏移   宽度  字段
+//	0..1   2     magic（固定 0xB7EC，拒绝非本协议数据报）
+//	2      1     version（固定 2）
+//	3      1     command
+//	4      1     flags（bit0=bootstrap 握手包，bit1=分片消息）
+//	5..11  7     name（不足空格补位）
+//	12..15 4     counter（uint32 小端，发送方单调递增；握手包为 0）
+//	16..17 2     payloadLen（包头之后的字节数，用于校验截断/拼接）
+//	18..19 2     fragIndex（从 0 开始）
+//	20..21 2     fragTotal（分片总数，1 表示不分片）
+//	22..29 8     msgID（uint64 小端；会话包必须 >0，握手包为 0）
+//
+// 紧跟包头的是负载；bootstrap 包以 8 字节随机盐开头，随后是 AES-GCM 密文+16B tag。
 const (
-	wireHeaderSize    = 15
-	wireFlagBootstrap = 0x01
-	wireFlagMask      = wireFlagBootstrap
-	wireSaltSize      = 8
-	wireTagSize       = 16 // AES-GCM 认证标签长度
-	wireKeySize       = 32 // AES-256 密钥长度
+	wireMagic          uint16 = 0xB7EC
+	wireVersion        uint8  = 2
+	wireNameSize              = 7
+	wireHeaderSize            = 30
+	wireFlagBootstrap         = 0x01
+	wireFlagFragmented        = 0x02
+	wireFlagMask              = wireFlagBootstrap | wireFlagFragmented
+	wireSaltSize              = 8
+	wireTagSize               = 16 // AES-GCM 认证标签长度
+	wireKeySize               = 32 // AES-256 密钥长度
 )

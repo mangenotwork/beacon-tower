@@ -127,8 +127,8 @@
 - [P0] **REL-02** 生命周期：`New` 只构造不联网；`Start(ctx)` / `Stop(ctx)` / `Wait()` / 幂等 `Close`；不接管信号、不 `os.Exit`；可选 `signal.NotifyContext` 示例。→ v0.1
 - [P0] **REL-03** 错误模型：消灭 `_ = err`；`PacketEncode/Decode` 返回可判定错误；解压设上限（防 zip bomb）；超 MTU 明确报错而非静默发送。→ v0.1
 - [P0] **REL-04** ID 生成：标准雪花或原子计数，单实例内严格唯一；修正 workerId 校验与位溢出；禁止每调用新建 worker。→ v0.1
-- [P0] **REL-05** 线格式 v2：增加 magic + version + flags + 长度 + msgId 字段；解包先校验长度与版本；明确与 v0.0.x 的不兼容策略。→ v0.2
-- [P0] **REL-06** 分片与重组：超过 MTU 自动分片（含首片/尾片标记），乱序重组、超时回收、重复片去重、内存上限；支持 64 KiB。→ v0.2
+- [P0] **REL-05** 线格式 v2：增加 magic + version + flags + 长度 + msgId 字段；解包先校验长度与版本；明确与 v0.0.x 的不兼容策略。→ v0.1.0（原计划 v0.2，已提前完成）
+- [P0] **REL-06** 分片与重组：超过单包上限自动分片、乱序重组、超时回收、重复片去重、内存上限；支持 64 KiB。→ v0.1.0（原计划 v0.2，已提前完成）
 - [P0] **REL-07** 去重与幂等：Put/Notice 携带 `msgId`(+seq)，接收端滑动窗口去重；ACK 重发不导致业务重复执行。→ v0.2
 - [P0] **REL-08** 在线重传：已连接时未 ACK 的消息定时重传（指数退避 + 上限 + 抖动），与积压队列统一调度，不再只靠重连。→ v0.2
 - [P1] **REL-09** 顺序语义：同一 `(client,label)` 的 Put 保证 FIFO（按 seq 排序或明确文档化为「不保证顺序」并给业务侧排序工具）。→ v0.2
@@ -410,13 +410,14 @@
 | 测试 | 9 个测试文件重写 + `internal/testproxy`；集成覆盖多客户端隔离/确定性丢包/ACK 丢失去重/Notice 重试/服务端重启/停机积压恢复；fuzz 覆盖 AEAD 解包 |
 | 文档/CI | README 按新 API 重写；`docs/bench-baseline.md` 记录新基线与 C1–C15 验证；CI 的 fuzz target 更新为 `FuzzOpenPacketSession`，集成测试可在 `-race` 下运行 |
 
-**验证结果**：`go vet ./...` 通过；`go test ./... -count=3` 全绿（约 6s）；覆盖率 udp 73.5% / testproxy 88.5%。关键指标对比 v0.0.3：端到端 Put **2,419 → 29,918 put/s**；丢包补发 **4.79s → ≈100ms**；ACK 丢失业务重复执行 **2 次 → 1 次**；ID 突发唯一性 **11/10万 → 20万/20万**。详见 [docs/bench-baseline.md](./docs/bench-baseline.md)。
+**验证结果**：`go vet ./...` 通过；`go test ./... -count=3` 全绿（约 6s）；覆盖率 udp 72.6% / testproxy 88.5%。关键指标对比 v0.0.3：端到端 Put **2,419 → 32,855 put/s**；丢包补发 **4.79s → ≈100ms**；ACK 丢失业务重复执行 **2 次 → 1 次**；ID 突发唯一性 **11/10万 → 20万/20万**。详见 [docs/bench-baseline.md](./docs/bench-baseline.md)。
 
 ### 12.1 需求完成状态（v0.1 范围）
 
 - 已完成：REL-01/02/03/04/07/08/10/11/12/13、SEC-01/02/03/04/05、DX-01/04/05、PERF-01/02（zlib writer 池化）、PERF-04（benchmark）、OBS-01（Stats）、ENG-01（测试骨架）、ENG-03（CI 更新）。
-- 部分完成：REL-05（改用 flags/counter + AEAD，未加 magic/version 字段）、DX-03（注册返回 error/panic 回 badReq，Put handler 仍无返回值）、DX-06（README/GoDoc 已重写，示例待 v0.3）、OBS-03（结构化文本日志，未加包轨迹）。
-- 未开始（后续版本）：SEC-06（服务端身份双向认证，v0.2）、REL-06（分片重组，v0.2）、REL-09（顺序语义，v0.2）、DX-02（Context API，v0.3）、DX-07（Set 应答/Ping/Get 指定 ClientInfo，v0.3）、OBS-02/04、TRANS-01、子模块 `udp/v0.1.0` tag 与 CI 首推验证。
+- 部分完成：DX-03（注册返回 error/panic 回 badReq，Put handler 仍无返回值）、DX-06（README/GoDoc 已重写，示例待 v0.3）、OBS-03（结构化文本日志，未加包轨迹）。
+- 未开始（后续版本）：SEC-06（服务端身份双向认证，v0.2）、REL-09（顺序语义，文档化「不保证顺序」，未做业务侧排序工具）、DX-02（Context API，v0.3）、DX-07（Set 应答/Ping/Get 指定 ClientInfo，v0.3）、OBS-02/04、TRANS-01、子模块 `udp/v0.1.0` tag 与 CI 首推验证。
+- **REL-05 / REL-06 已在本轮补完成（原计划 v0.2，提前合入），见 §13。**
 
 ### 12.2 破坏性变更（迁移必读）
 
@@ -424,6 +425,30 @@
 2. **API 变更**：`SetServersConf`/`SetClientConf` → 函数式 Option；`Run` 不再接管信号且返回 error，新增 `Start/Wait/Stop`；`Client.Put` 返回 error；`Get` 超时参数改为 `time.Duration`；`Notice` 返回 `(NoticeResult, error)`；`SetNoticeRetry` 移除；`OnLineTable` 键改为 `name@addr`；导出的内部实现与包级全局 map（`PacketEncoder`/`DesECB*`/`Sign*`/`GetDataMap`/`NoticeDataMap`/`LogClose`/`BacklogLoad`）移除。
 3. **积压持久化默认关闭**：需 `WithBacklogDir(dir)` 显式开启；只读写配置目录/文件，不再扫描当前目录 `*.udb`。
 4. **默认凭据保留但明确警告**：`connectCode=c` / `secret=12345678` 仅用于开发，日志只提示「默认凭据不安全」，不打印取值。
+
+## 13. REL-01 ~ REL-13 补充执行记录（2026-12-17）
+
+**结论**：§4.1 的 REL-01 ~ REL-13 已全部满足（REL-09 按计划采用「文档化不保证顺序」的可选分支）。其中 REL-05（线格式 v2）与 REL-06（分片重组）原计划在 v0.2 完成，本轮提前合入 v0.1.0（尚未打 tag，不存在外部兼容负担）。
+
+| 需求 | 状态 | 本轮新增/证据 |
+| --- | --- | --- |
+| REL-01 并发安全 | 完成 | 实例级锁 + 固定 worker pool + 有界队列；集成测试可 `-count=3` 重复、`Stats().PacketsDropped` 可见丢包 |
+| REL-02 生命周期 | 完成（补充） | Start/Run/Wait/Stop 已有；新增 `WaitContext(ctx)` / `StopContext(ctx)`（带取消/超时，停止流程后台继续） |
+| REL-03 错误模型 | 完成 | 新增 `ErrMessageTooLarge`（整条消息超限）与 `ErrVersionMismatch`（对端协议版本不符） |
+| REL-04 ID 生成 | 完成 | 雪花生成器：20 万突发唯一、50×2000 并发唯一、严格递增 |
+| REL-05 线格式 v2 | **本轮完成** | 包头 30B：magic(2)/version(2)/cmd/flags/name(7)/counter(4)/payloadLen(2)/fragIndex(2)/fragTotal(2)/msgID(8)；解包先校验 magic/version/长度/flags/分片/counter/msgID 再 AEAD；`wire_test.go` 全覆盖 |
+| REL-06 分片与重组 | **本轮完成** | 消息层自动分片（单分片上限 maxDatagram-46=1154B）、按 msgID 重组、乱序/重复/缺片/超时/容量淘汰（`assembler.go` + 15 组用例）、默认 maxMessage 64KiB；大消息 Put/Get/Notice 端到端逐字节一致；丢首个分片后整条重传 ≈100ms 补齐 |
+| REL-07 去重与幂等 | 完成 | 服务端按 name+msgID 去重（跨重连），客户端 Notice 去重；ACK 丢失场景 handler 恰好执行 1 次 |
+| REL-08 在线重传 | 完成（增强） | 未 ACK 按「补发节奏」批量重传；新增 `WithDrainInterval`（默认 50ms，与心跳解耦，恢复更快）；benchmark 0 lost |
+| REL-09 顺序语义 | 完成（文档化分支） | README「已知限制」明确：不保证顺序，业务需按 label 自行排序；未承诺严格 FIFO |
+| REL-10 Notice 重写 | 完成 | 逐目标 ACK/重试/部分成功 `NoticeResult`；大 data 自动分片 |
+| REL-11 在线表修正 | 完成 | 键 `name@addr`、按节点剔除、同名多节点独立；多客户端集成用例 |
+| REL-12 心跳与状态机 | 完成 | 立即握手、3 次心跳丢失重连、未连接 Get 快速失败、心跳/重连退避可配 |
+| REL-13 积压引擎重写 | 完成 | 实例级积压、长度+CRC32+JSON、原子 compact、只读自身文件、限速批量补发；跨重启恢复用例 |
+
+**验证**：`go vet` 通过；`go test ./... -count=3` 全绿（约 5.6s）；覆盖率 udp 72.6% / testproxy 88.5%；benchmark 单客户端 Put **32,855 put/s**（0 lost）。详见 [docs/bench-baseline.md](./docs/bench-baseline.md) §6。
+
+**破坏性变更（相对上一轮未发布的 15B 头方案）**：包头 15B→30B（新增 magic/version/payloadLen/fragIndex/fragTotal/msgID），msgID 从负载移到包头，负载结构去掉 ID 字段；任何旧构建与新实现不互通，双端必须同时升级。
 
 ## 附录 A：旧 TODOLIST 与新需求映射
 

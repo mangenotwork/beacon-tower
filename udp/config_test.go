@@ -28,6 +28,11 @@ func TestOptionValidation(t *testing.T) {
 		{"notice重试非法", []Option{WithNoticeRetry(0, 0)}},
 		{"重连退避非法", []Option{WithReconnectBackoff(0, 0)}},
 		{"ID节点越界", []Option{WithIDNode(2000)}},
+		{"maxMessage过小", []Option{WithMaxMessage(100)}},
+		{"maxMessage过大", []Option{WithMaxMessage(2 << 20)}},
+		{"重组超时非正", []Option{WithReassemblyTimeout(0)}},
+		{"重组上限为零", []Option{WithMaxAssemblies(0)}},
+		{"重组上限越界", []Option{WithMaxAssemblies(65)}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -107,13 +112,13 @@ func TestPutTooLargeFailsFast(t *testing.T) {
 	}
 	defer func() { _ = c.Stop() }()
 
-	payload := make([]byte, 3000)
+	payload := make([]byte, 100<<10) // 编码后（base64）远超默认 maxMessage=64KiB
 	if _, err := rand.Read(payload); err != nil {
 		t.Fatalf("生成随机负载失败: %v", err)
 	}
 	err = c.Put("p", payload)
-	if !errors.Is(err, ErrPacketTooLarge) {
-		t.Fatalf("超长 Put 应返回 ErrPacketTooLarge，实际 %v", err)
+	if !errors.Is(err, ErrMessageTooLarge) {
+		t.Fatalf("超过 maxMessage 的 Put 应返回 ErrMessageTooLarge，实际 %v", err)
 	}
 	if got := c.backlog.len(); got != 0 {
 		t.Fatalf("超长消息不应进入积压，实际 %d 条", got)

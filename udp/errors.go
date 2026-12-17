@@ -45,4 +45,8 @@ var (
 	ErrNoticePartial = errors.New("beacon-tower: notice partially delivered")
 	// ErrNotStarted 实例尚未 Start。
 	ErrNotStarted = errors.New("beacon-tower: not started")
+	// ErrMessageTooLarge 单条消息编码后超过 maxMessage（可配置，默认 64 KiB）。
+	ErrMessageTooLarge = errors.New("beacon-tower: message too large")
+	// ErrVersionMismatch 线格式版本不匹配（对端使用了不同的协议版本）。
+	ErrVersionMismatch = errors.New("beacon-tower: wire version mismatch")
 )

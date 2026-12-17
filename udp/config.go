@@ -36,11 +36,20 @@ const (
 	defaultBacklogBatch      = 64
 	defaultReconnectMin      = 500 * time.Millisecond
 	defaultReconnectMax      = 10 * time.Second
-	defaultMaxDecompressed   = 1 << 20 // 单条消息解压后上限，防 zip bomb
-	minMaxDatagram           = 256
-	maxMaxDatagram           = 9000
-	minSecretLen             = 8
-	maxNameLen               = 7
+	defaultDrainInterval     = 50 * time.Millisecond // 积压补发节奏（独立于心跳）
+	defaultMaxDecompressed   = 1 << 20               // 单条消息解压后上限，防 zip bomb
+
+	defaultMaxMessage        = 64 << 10 // 单条消息（编码后）上限，超过报 ErrMessageTooLarge
+	defaultReassemblyTimeout = 5 * time.Second
+	defaultMaxAssemblies     = 8
+	minMaxMessage            = 1024
+	maxMaxMessage            = 1 << 20
+	maxAssembliesLimit       = 64
+
+	minMaxDatagram = 256
+	maxMaxDatagram = 9000
+	minSecretLen   = 8
+	maxNameLen     = 7
 )
 
 // options 是 Servers/Client 共用的配置集合，由 New 时校验并固化为内部配置。
@@ -71,6 +80,14 @@ type options struct {
 	reconnectMax time.Duration
 
 	idNode int64 // <0 表示自动分配
+
+	// 分片与重组（REL-05 / REL-06）。
+	drainInterval     time.Duration // 积压补发节奏（独立于心跳）
+	maxMessage        int           // 单条消息编码后上限
+	reassemblyTimeout time.Duration // 未完成重组超时
+	maxAssemblies     int           // 每个对端同时进行的重组上限
+	chunkSize         int           // 单个分片的最大明文负载（由 maxDatagram 推导）
+	maxFragments      int           // 单条消息最大分片数（由 maxMessage/chunkSize 推导）
 }
 
 func defaultOptions() options {
@@ -96,6 +113,11 @@ func defaultOptions() options {
 		reconnectMin:   defaultReconnectMin,
 		reconnectMax:   defaultReconnectMax,
 		idNode:         -1,
+
+		drainInterval:     defaultDrainInterval,
+		maxMessage:        defaultMaxMessage,
+		reassemblyTimeout: defaultReassemblyTimeout,
+		maxAssemblies:     defaultMaxAssemblies,
 	}
 }
 
@@ -150,7 +172,7 @@ func WithLogger(l Logger) Option {
 	}
 }
 
-// WithMaxDatagram 设置单个数报的最大字节数（包含 15 字节头与 AEAD tag）。
+// WithMaxDatagram 设置单个数据报的最大字节数（包含 30 字节包头与 16 字节 AEAD tag；bootstrap 包另加 8 字节盐）。
 func WithMaxDatagram(n int) Option {
 	return func(o *options) error {
 		if n < minMaxDatagram || n > maxMaxDatagram {
@@ -311,6 +333,51 @@ func WithIDNode(node int64) Option {
 	}
 }
 
+// WithDrainInterval 设置客户端的积压补发节奏（默认 50ms；越小恢复越快、唤醒越频繁）。
+func WithDrainInterval(d time.Duration) Option {
+	return func(o *options) error {
+		if d <= 0 {
+			return fmt.Errorf("%w: drainInterval 必须 > 0", ErrInvalidArgument)
+		}
+		o.drainInterval = d
+		return nil
+	}
+}
+
+// WithMaxMessage 设置单条消息（JSON/压缩编码后）的最大字节数，超过返回 ErrMessageTooLarge。
+// 消息会被自动分片，每片仍受 maxDatagram 约束。
+func WithMaxMessage(n int) Option {
+	return func(o *options) error {
+		if n < minMaxMessage || n > maxMaxMessage {
+			return fmt.Errorf("%w: maxMessage 必须在 [%d,%d]", ErrInvalidArgument, minMaxMessage, maxMaxMessage)
+		}
+		o.maxMessage = n
+		return nil
+	}
+}
+
+// WithReassemblyTimeout 设置分片重组超时：超过该时长仍未凑齐的分片组会被回收。
+func WithReassemblyTimeout(d time.Duration) Option {
+	return func(o *options) error {
+		if d <= 0 {
+			return fmt.Errorf("%w: reassemblyTimeout 必须 > 0", ErrInvalidArgument)
+		}
+		o.reassemblyTimeout = d
+		return nil
+	}
+}
+
+// WithMaxAssemblies 设置每个对端同时进行的重组组数上限（1..64）。
+func WithMaxAssemblies(n int) Option {
+	return func(o *options) error {
+		if n < 1 || n > maxAssembliesLimit {
+			return fmt.Errorf("%w: maxAssemblies 必须在 [1,%d]", ErrInvalidArgument, maxAssembliesLimit)
+		}
+		o.maxAssemblies = n
+		return nil
+	}
+}
+
 func applyOptions(opts []Option, o *options, isServer bool) error {
 	for _, opt := range opts {
 		if opt == nil {
@@ -347,6 +414,26 @@ func applyOptions(opts []Option, o *options, isServer bool) error {
 	}
 	if o.backlogBatch > o.backlogMemMax {
 		o.backlogBatch = o.backlogMemMax
+	}
+	if o.drainInterval < 5*time.Millisecond {
+		o.drainInterval = 5 * time.Millisecond
+	}
+	if o.maxMessage < 1 || o.maxMessage > maxMaxMessage {
+		return fmt.Errorf("%w: maxMessage 越界", ErrInvalidArgument)
+	}
+	o.chunkSize = o.maxDatagram - wireHeaderSize - wireTagSize
+	if o.chunkSize < 64 {
+		return fmt.Errorf("%w: maxDatagram 太小，单分片不足 64 字节", ErrInvalidArgument)
+	}
+	o.maxFragments = (o.maxMessage + o.chunkSize - 1) / o.chunkSize
+	if o.maxFragments < 1 {
+		o.maxFragments = 1
+	}
+	if o.maxFragments > 65535 {
+		return fmt.Errorf("%w: maxMessage/maxDatagram 组合导致分片数超过 uint16", ErrInvalidArgument)
+	}
+	if o.reassemblyTimeout <= 0 || o.maxAssemblies < 1 {
+		return fmt.Errorf("%w: reassembly 参数非法", ErrInvalidArgument)
 	}
 	if o.logger == nil {
 		o.logger = defaultLogger()

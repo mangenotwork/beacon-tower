@@ -40,7 +40,15 @@ func BenchmarkSealOpenPacket(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		counter := uint32(i) + 1
-		wire, err := sealPacket(key, false, commandPut, "node1", counter, payload, defaultMaxDatagram)
+		meta := wireMeta{
+			Command:   commandPut,
+			Name:      "node1",
+			Counter:   counter,
+			MsgID:     uint64(i + 1),
+			FragIndex: 0,
+			FragTotal: 1,
+		}
+		wire, err := sealPacket(key, meta, payload, defaultMaxDatagram)
 		if err != nil {
 			b.Fatalf("sealPacket: %v", err)
 		}
@@ -58,7 +66,7 @@ func BenchmarkEncodePayload(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if _, err := encodePayload(putPayload{Label: "put", ID: int64(i), Body: body}, true); err != nil {
+				if _, err := encodePayload(putPayload{Label: "put", Body: body}, true); err != nil {
 					b.Fatalf("encodePayload: %v", err)
 				}
 			}
@@ -68,7 +76,7 @@ func BenchmarkEncodePayload(b *testing.B) {
 
 func BenchmarkDecodePayload(b *testing.B) {
 	body := benchRandom(512)
-	encoded, err := encodePayload(putPayload{Label: "put", ID: 1, Body: body}, true)
+	encoded, err := encodePayload(putPayload{Label: "put", Body: body}, true)
 	if err != nil {
 		b.Fatalf("encodePayload: %v", err)
 	}
@@ -145,7 +153,8 @@ func BenchmarkEndToEndPut(b *testing.B) {
 	}
 
 	c := startTestClient(b, serverAddr(s), WithLogger(NopLogger()),
-		WithName("bench"), WithHeartbeat(time.Second), WithBacklogMemMax(1<<24))
+		WithName("bench"), WithHeartbeat(200*time.Millisecond),
+		WithDrainInterval(10*time.Millisecond), WithBacklogBatch(256), WithBacklogMemMax(1<<24))
 	if !waitConnected(b, c, 3*time.Second) {
 		b.Fatal("客户端未完成握手")
 	}

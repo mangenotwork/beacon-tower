@@ -1,5 +1,10 @@
 package udp
 
+// 负载编解码：JSON 序列化 + 可选 zlib 压缩（PLAN.md C12：错误必须返回，不吞）。
+//
+// msgID / 分片信息在线格式包头中（REL-05），负载只承载业务字段。
+// zlib 压缩器通过 sync.Pool 复用；解压设置输出上限，防 zip bomb。
+
 import (
 	"bytes"
 	"compress/zlib"
@@ -9,10 +14,6 @@ import (
 	"sync"
 )
 
-// 负载编解码：JSON 序列化 + 可选 zlib 压缩（PLAN.md C12：错误必须返回，不吞）。
-//
-// zlib 压缩器通过 sync.Pool 复用，解决基线里「每条消息新建 writer 固定分配约 800KB」
-// 的性能问题（docs/bench-baseline.md §2）；解压设置输出上限，防 zip bomb。
 const maxDecompressedSize = 1 << 20 // 1 MiB
 
 var zlibWriterPool = sync.Pool{
@@ -49,7 +50,6 @@ func decompressPayload(src []byte) ([]byte, error) {
 	defer func() { _ = zr.Close() }()
 
 	var buf bytes.Buffer
-	// 多读 1 字节用于判断是否超过上限。
 	lr := io.LimitReader(zr, maxDecompressedSize+1)
 	n, err := io.Copy(&buf, lr)
 	if err != nil {
@@ -61,7 +61,7 @@ func decompressPayload(src []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// encodePayload 把结构体编码为负载：JSON → (可选) zlib。
+// encodePayload 把结构体编码为消息负载：JSON → (可选) zlib。
 func encodePayload(v interface{}, compress bool) ([]byte, error) {
 	raw, err := json.Marshal(v)
 	if err != nil {
@@ -73,7 +73,7 @@ func encodePayload(v interface{}, compress bool) ([]byte, error) {
 	return compressPayload(raw)
 }
 
-// decodePayload 把负载解码到结构体：(可选) zlib → JSON。
+// decodePayload 把重组后的完整负载解码到结构体：(可选) zlib → JSON。
 func decodePayload(data []byte, compress bool, v interface{}) error {
 	raw := data
 	if compress {
@@ -89,30 +89,47 @@ func decodePayload(data []byte, compress bool, v interface{}) error {
 	return nil
 }
 
+// splitMessageSlices 把消息负载切成不超过 chunkSize 的分片；空负载返回一个空分片。
+// 返回的是 payload 的子切片（只读使用，不做深拷贝）。
+func splitMessageSlices(payload []byte, chunkSize int) [][]byte {
+	if chunkSize < 1 {
+		chunkSize = 1
+	}
+	if len(payload) == 0 {
+		return [][]byte{make([]byte, 0)}
+	}
+	n := (len(payload) + chunkSize - 1) / chunkSize
+	out := make([][]byte, 0, n)
+	for start := 0; start < len(payload); start += chunkSize {
+		end := start + chunkSize
+		if end > len(payload) {
+			end = len(payload)
+		}
+		out = append(out, payload[start:end])
+	}
+	return out
+}
+
 // ---- 线格式负载结构（内部协议，不导出：PLAN.md C13）----
+// 消息 ID 与分片信息在包头，负载里不再重复。
 
 type putPayload struct {
 	Label string `json:"label"`
-	ID    int64  `json:"id"`
 	Body  []byte `json:"body"`
 }
 
 type getPayload struct {
 	Label string `json:"label"`
-	ID    int64  `json:"id"`
 	Param []byte `json:"param,omitempty"`
-	Data  []byte `json:"data,omitempty"`
 }
 
 type noticePayload struct {
 	Label string `json:"label"`
-	ID    int64  `json:"id"`
 	Data  []byte `json:"data"`
 }
 
 type replyPayload struct {
 	Type        uint8  `json:"type"`
-	ID          int64  `json:"id"`
 	StateCode   uint8  `json:"state_code"`
 	HandlerCode int    `json:"handler_code,omitempty"`
 	Data        []byte `json:"data,omitempty"`

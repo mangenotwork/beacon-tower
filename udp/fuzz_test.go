@@ -26,7 +26,7 @@ func fuzzSessionKey(f *testing.F) wireKey {
 func FuzzOpenPacketSession(f *testing.F) {
 	key := fuzzSessionKey(f)
 	payload := []byte("hello-fuzz-payload")
-	wire, err := sealPacket(key, false, commandPut, "node1", 1, payload, defaultMaxDatagram)
+	wire, err := sealPacket(key, wireMeta{Command: commandPut, Name: "node1", Counter: 1, MsgID: 1, FragTotal: 1}, payload, defaultMaxDatagram)
 	if err != nil {
 		f.Fatalf("sealPacket: %v", err)
 	}
@@ -51,7 +51,7 @@ func FuzzOpenPacketSession(f *testing.F) {
 
 func FuzzOpenPacketBootstrap(f *testing.F) {
 	key := bootstrapKeyFromSecret(testSecret)
-	wire, err := sealPacket(key, true, commandConnect, "node1", 0, []byte("connect-code"), defaultMaxDatagram)
+	wire, err := sealPacket(key, wireMeta{Command: commandConnect, Name: "node1", FragTotal: 1, Bootstrap: true}, []byte("connect-code"), defaultMaxDatagram)
 	if err != nil {
 		f.Fatalf("sealPacket: %v", err)
 	}
@@ -75,7 +75,7 @@ func FuzzOpenPacketBootstrap(f *testing.F) {
 }
 
 func FuzzDecodePayload(f *testing.F) {
-	valid, err := encodePayload(putPayload{Label: "put", ID: 1, Body: []byte("x")}, true)
+	valid, err := encodePayload(putPayload{Label: "put", Body: []byte("x")}, true)
 	if err != nil {
 		f.Fatalf("encodePayload: %v", err)
 	}
