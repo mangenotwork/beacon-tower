@@ -1,46 +1,49 @@
 package udp
 
-// 测试共用脚手架。
-//
-// 说明（v0.0.3 的已知限制）：Servers.Run / Client.Run 都是永久阻塞、没有 Stop 接口，
-// 因此这里的测试 server/client 在用例结束后仍会保留 goroutine。测试进程退出时一并回收，
-// 数量很少（每个用例 1c/1s），不影响结论。v0.1 引入 Start/Stop 后应改为 t.Cleanup 优雅关闭。
+// 测试共用脚手架：实例创建/清理、条件轮询、积压计数。
 
 import (
 	"testing"
 	"time"
 )
 
-// probeLabel 是客户端就绪探针使用的 Get 标签，服务端需注册。
-const probeLabel = "__probe"
+const testSecret = "0123456789abcdef"
 
-func startTestServers(tb testing.TB, register func(s *Servers)) *Servers {
+// startTestServers 启动一个随机端口的服务端，Cleanup 时 Stop。
+func startTestServers(tb testing.TB, opts ...Option) *Servers {
 	tb.Helper()
-	s, err := NewServers("127.0.0.1", 0)
+	args := append([]Option{WithLogger(NopLogger())}, opts...)
+	s, err := NewServers("127.0.0.1", 0, args...)
 	if err != nil {
 		tb.Fatalf("NewServers: %v", err)
 	}
-	if register != nil {
-		register(s)
+	if err := s.Start(); err != nil {
+		_ = s.Stop()
+		tb.Fatalf("Servers.Start: %v", err)
 	}
-	go s.Run()
+	tb.Cleanup(func() { _ = s.Stop() })
 	return s
 }
 
-func startTestClient(tb testing.TB, host string, register func(c *Client)) *Client {
+// startTestClient 启动一个客户端，Cleanup 时 Stop。
+func startTestClient(tb testing.TB, host string, opts ...Option) *Client {
 	tb.Helper()
-	c, err := NewClient(host)
+	args := append([]Option{WithLogger(NopLogger())}, opts...)
+	c, err := NewClient(host, args...)
 	if err != nil {
 		tb.Fatalf("NewClient(%q): %v", host, err)
 	}
-	if register != nil {
-		register(c)
+	if err := c.Start(); err != nil {
+		_ = c.Stop()
+		tb.Fatalf("Client.Start: %v", err)
 	}
-	go c.Run()
+	tb.Cleanup(func() { _ = c.Stop() })
 	return c
 }
 
-func waitFor(tb testing.TB, timeout time.Duration, what string, cond func() bool) bool {
+func serverAddr(s *Servers) string { return s.LocalAddr().String() }
+
+func waitCondition(tb testing.TB, timeout time.Duration, what string, cond func() bool) bool {
 	tb.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
@@ -53,21 +56,34 @@ func waitFor(tb testing.TB, timeout time.Duration, what string, cond func() bool
 	return false
 }
 
-// waitClientReady 通过「真的能拿到 Get 应答」判定握手完成，避免直接读 c.state（库内无同步）。
-func waitClientReady(tb testing.TB, c *Client, timeout time.Duration) bool {
+func waitConnected(tb testing.TB, c *Client, timeout time.Duration) bool {
 	tb.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if _, err := c.GetTimeOut(probeLabel, nil, 100); err == nil {
-			return true
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	tb.Logf("等待客户端握手超时: %s", timeout)
-	return false
+	return waitCondition(tb, timeout, "客户端握手完成", c.Connected)
 }
 
-func waitBacklogEmpty(tb testing.TB, timeout time.Duration) bool {
+func waitBacklogDrained(tb testing.TB, c *Client, timeout time.Duration) bool {
 	tb.Helper()
-	return waitFor(tb, timeout, "积压队列清空", func() bool { return backlogLen() == 0 })
+	return waitCondition(tb, timeout, "积压排空", func() bool { return c.backlog.len() == 0 })
+}
+
+// shortHeartbeat 返回一套「测试友好」的客户端参数：快速心跳与短重连退避。
+func shortClientOpts(extra ...Option) []Option {
+	base := []Option{
+		WithHeartbeat(50 * time.Millisecond),
+		WithReconnectBackoff(20*time.Millisecond, 200*time.Millisecond),
+		WithGetTimeout(800 * time.Millisecond),
+	}
+	return append(base, extra...)
+}
+
+// shortServerOpts 返回一套「测试友好」的服务端参数：快速扫描与剔除。
+func shortServerOpts(extra ...Option) []Option {
+	base := []Option{
+		WithHeartbeat(100 * time.Millisecond),
+		WithOnlineTimeout(500 * time.Millisecond),
+		WithScanInterval(100 * time.Millisecond),
+		WithWorkers(4),
+		WithQueueDepth(256),
+	}
+	return append(base, extra...)
 }

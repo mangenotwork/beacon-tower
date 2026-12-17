@@ -1,412 +1,890 @@
 package udp
 
 import (
+	"errors"
 	"fmt"
 	"net"
-	"os"
-	"os/signal"
-	"strconv"
 	"strings"
-	"syscall"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
+const clientStateNew int32 = 0
+const clientStateConnecting int32 = 1
+const clientStateConnected int32 = 2
+const clientStateClosed int32 = 3
+
+const maxMissedHeartbeats = 3
+
+// Client 是 UDP 客户端实例。
+//
+// 与 v0.0.3 的关键区别（PLAN.md C2/C4/C6/C9/C10）：
+//   - 状态机显式建模（未连接/连接中/已连接/已关闭），心跳回包丢失会触发重连而不是停摆 5s；
+//   - 不再接管信号、不再 os.Exit；Start/Stop 可嵌入宿主程序；
+//   - 积压是实例级、可配置目录/批量/限速，只在「已连接」时按批次补发，不会整队灌出；
+//   - 服务端按 msgID 去重，ACK 丢失后的重传不会重复执行业务。
 type Client struct {
-	ServersHost  string           // serversIP:port
-	Conn         *net.UDPConn     // 连接对象
-	SConn        *net.UDPAddr     // s端连接信息
-	name         string           // client的名称
-	connectCode  string           // 连接code 是静态的由server端配发
-	state        int              // 0:未连接   1:连接成功  2:server端丢失
-	sign         string           // 签名
-	secretKey    string           // 数据传输加密解密秘钥
-	GetHandle    ClientGetFunc    // get方法
-	NoticeHandle ClientNoticeFunc // 接收通知的方法
+	host string
+
+	cfg options
+	log Logger
+	ids *idGenerator
+	ctr counters
+
+	mu            sync.RWMutex
+	state         int32
+	conn          *net.UDPConn
+	remote        *net.UDPAddr
+	session       *clientSession
+	missed        int
+	nextAttempt   time.Time
+	backoff       time.Duration
+	lastHeartbeat time.Time
+	lastSent      map[int64]time.Time
+	pendingLoad   bool // 重连后需要把磁盘上未确认的积压重新载入内存补发
+
+	lastReply int64 // UnixNano，原子
+
+	getHandles    map[string]ClientGetFunc
+	noticeHandles map[string]ClientNoticeFunc
+	handleMu      sync.RWMutex
+
+	backlog *backlog
+
+	getsMu sync.Mutex
+	gets   map[int64]*clientGetPending
+
+	seenMu    sync.Mutex
+	seen      map[int64]struct{}
+	seenOrder []int64
+
+	lifeMu   sync.Mutex
+	started  bool
+	stopOnce sync.Once
+	stopErr  error
+	stopCh   chan struct{}
+	wg       sync.WaitGroup
+
+	jobCh   chan *clientJob
+	bufPool sync.Pool
 }
 
-type ClientConf struct {
-	Name        string
-	ConnectCode string
-	SecretKey   string // 数据传输加密解密秘钥
+type clientJob struct {
+	buf  []byte
+	n    int
+	addr *net.UDPAddr
 }
 
-func SetClientConf(clientName, connectCode, secretKey string) ClientConf {
-	return ClientConf{
-		Name:        clientName,
-		ConnectCode: connectCode,
-		SecretKey:   secretKey,
-	}
+type clientSession struct {
+	*baseSession
 }
 
-func NewClient(host string, conf ...ClientConf) (*Client, error) {
-	c := &Client{
-		ServersHost:  host,
-		state:        0,
-		GetHandle:    make(ClientGetFunc),
-		NoticeHandle: make(ClientNoticeFunc),
+type clientGetPending struct {
+	ch chan serverGetResult
+}
+
+// NewClient 构造客户端；不建立网络连接，Start 时才 Dial 并发起握手（PLAN.md C4）。
+func NewClient(host string, opts ...Option) (*Client, error) {
+	if strings.TrimSpace(host) == "" {
+		return nil, fmt.Errorf("%w: host 不能为空", ErrInvalidArgument)
 	}
-	if len(conf) >= 1 {
-		if len(conf[0].ConnectCode) > 0 {
-			c.connectCode = conf[0].ConnectCode
-		}
-		if strings.IndexAny(conf[0].Name, "@") != -1 {
-			return nil, ErrClientNameErr
-		}
-		if len(conf[0].Name) > 7 {
-			return nil, ErrNmeLengthAbove
-		}
-		if len(conf[0].Name) > 0 && len(conf[0].Name) <= 7 {
-			c.name = conf[0].Name
-		}
-		if len(conf[0].SecretKey) != 8 {
-			return nil, fmt.Errorf("秘钥的长度只能为8，并且与Servers端统一")
-		} else if len(conf[0].SecretKey) == 0 {
-			c.secretKey = DefaultSecretKey
-		} else {
-			c.secretKey = conf[0].SecretKey
-		}
-	} else {
-		c.DefaultClientName()
-		c.DefaultConnectCode()
-		c.DefaultSecretKey()
-	}
-	sHost := strings.Split(c.ServersHost, ":")
-	sip := net.ParseIP(sHost[0])
-	sport, err := strconv.Atoi(sHost[1])
-	srcAddr := &net.UDPAddr{IP: net.IPv4zero, Port: 0}
-	dstAddr := &net.UDPAddr{IP: sip, Port: sport}
-	c.Conn, err = net.DialUDP("udp", srcAddr, dstAddr)
+	remote, err := net.ResolveUDPAddr("udp", host)
 	if err != nil {
-		Error(err)
+		return nil, fmt.Errorf("%w: host=%q 非法: %v", ErrInvalidArgument, host, err)
 	}
-	// 连接服务器
-	c.ConnectServers()
+	cfg := defaultOptions()
+	if err := applyOptions(opts, &cfg, false); err != nil {
+		return nil, err
+	}
+	ids, err := newIDGenerator(cfg.idNode)
+	if err != nil {
+		return nil, err
+	}
+	logger := cfg.logger
+	if logger == nil {
+		logger = defaultLogger()
+	}
+
+	bl, err := newBacklog(backlogConfig{
+		Dir:          cfg.backlogDir,
+		FileName:     backlogFileName(cfg.name),
+		MemMax:       cfg.backlogMemMax,
+		BatchSize:    cfg.backlogBatch,
+		FileMaxBytes: cfg.backlogFileMax,
+	}, logger)
+	if err != nil {
+		return nil, err
+	}
+
+	c := &Client{
+		host:          host,
+		cfg:           cfg,
+		log:           logger,
+		ids:           ids,
+		remote:        remote,
+		backoff:       cfg.reconnectMin,
+		lastSent:      make(map[int64]time.Time),
+		getHandles:    make(map[string]ClientGetFunc),
+		noticeHandles: make(map[string]ClientNoticeFunc),
+		backlog:       bl,
+		gets:          make(map[int64]*clientGetPending),
+		seen:          make(map[int64]struct{}),
+		stopCh:        make(chan struct{}),
+	}
+	c.jobCh = make(chan *clientJob, cfg.queueDepth)
+	c.bufPool.New = func() interface{} { return make([]byte, cfg.maxDatagram) }
+
+	if cfg.connectCode == defaultConnectCode && cfg.secret == defaultSecret {
+		logger.Warnf("使用默认连接码/密钥（不安全），生产环境请通过 WithConnectCode / WithSecret 配置；日志不会打印凭据")
+	}
+	logger.Infof("客户端已创建（name=%q, host=%s, workers=%d, heartbeat=%v）",
+		cfg.name, host, cfg.workers, cfg.heartbeat)
 	return c, nil
 }
 
-func (c *Client) SetClientName(name string) error {
-	if strings.IndexAny(name, "@") != -1 {
-		return ErrClientNameErr
+func backlogFileName(name string) string {
+	if name == "" {
+		return "client.udb"
 	}
-	if len(name) > 0 && len(name) <= 7 {
-		c.name = name
+	return name + ".udb"
+}
+
+// resetStarted 在 Start 失败时回滚启动标记，允许调用方修复配置后重试。
+func (c *Client) resetStarted() {
+	c.lifeMu.Lock()
+	c.started = false
+	c.lifeMu.Unlock()
+}
+
+// GetName 返回客户端名称。
+func (c *Client) GetName() string { return c.cfg.name }
+
+// Connected 返回当前是否已建立会话。
+func (c *Client) Connected() bool { return atomic.LoadInt32(&c.state) == clientStateConnected }
+
+// LocalAddr 返回本地 socket 地址（Start 前为 nil）。
+func (c *Client) LocalAddr() net.Addr {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.conn == nil {
 		return nil
 	}
-	return ErrNmeLengthAbove
+	return c.conn.LocalAddr()
 }
 
-func (c *Client) SetConnectCode(code string) {
-	c.connectCode = code
-}
+// Stats 返回实例统计快照。
+func (c *Client) Stats() Stats { return c.ctr.snapshot() }
 
-func (c *Client) SetSecretKey(key string) error {
-	if len(key) != 8 {
-		return ErrClientSecretKey
+// Start 建立 socket、加载积压、启动收发与心跳/重连循环。可重复调用。
+func (c *Client) Start() error {
+	c.lifeMu.Lock()
+	if c.started {
+		c.lifeMu.Unlock()
+		select {
+		case <-c.stopCh:
+			return ErrClosed
+		default:
+			return nil
+		}
 	}
-	c.secretKey = key
+	c.started = true
+	c.lifeMu.Unlock()
+
+	conn, err := net.DialUDP("udp", nil, c.remote)
+	if err != nil {
+		c.resetStarted()
+		return fmt.Errorf("beacon-tower: DialUDP %s 失败: %w", c.host, err)
+	}
+
+	if n, err := c.backlog.load(); err != nil {
+		_ = conn.Close()
+		c.resetStarted()
+		return fmt.Errorf("beacon-tower: 加载积压失败: %w", err)
+	} else if n > 0 {
+		c.log.Infof("从磁盘恢复积压 %d 条（将在连接建立后按批次补发）", n)
+	}
+
+	c.mu.Lock()
+	c.conn = conn
+	atomic.StoreInt32(&c.state, clientStateConnecting)
+	c.nextAttempt = time.Now()
+	c.lastHeartbeat = time.Now()
+	c.backoff = c.cfg.reconnectMin
+	c.mu.Unlock()
+
+	c.wg.Add(1)
+	go c.readLoop()
+	for i := 0; i < c.cfg.workers; i++ {
+		c.wg.Add(1)
+		go c.workerLoop()
+	}
+	c.wg.Add(1)
+	go c.livenessLoop()
+	c.wg.Add(1)
+	go c.drainLoop()
+
+	// 立即发起首次握手，不等待第一个心跳周期。
+	c.sendConnect()
 	return nil
 }
 
-func (c *Client) Run() {
-	// 时间轮,心跳维护，动态刷新签名
-	c.timeWheel()
-	ch := make(chan os.Signal, 1)
-	signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT, syscall.SIGKILL, syscall.SIGHUP, syscall.SIGQUIT)
-	go func() {
-		select {
-		case s := <-ch:
-			Info("Client退出....")
-			toUdb() // 将积压的数据持久化
-			if i, ok := s.(syscall.Signal); ok {
-				os.Exit(int(i))
-			} else {
-				os.Exit(0)
-			}
-		}
-	}()
+// Run 是「Start + Wait」的便捷方法，阻塞直到 Stop；不接管信号、不 os.Exit。
+func (c *Client) Run() error {
+	if err := c.Start(); err != nil {
+		return err
+	}
+	c.Wait()
+	return nil
+}
 
-	// 启动与servers进行交互
-	data := make([]byte, 1024)
+// Wait 阻塞直到收发/心跳循环全部退出。
+func (c *Client) Wait() { c.wg.Wait() }
+
+// Stop 优雅停止：停止收发、把未确认积压落盘、关闭 socket。幂等。
+func (c *Client) Stop() error {
+	c.stopOnce.Do(func() {
+		atomic.StoreInt32(&c.state, clientStateClosed)
+		close(c.stopCh)
+		c.mu.Lock()
+		if c.conn != nil {
+			_ = c.conn.Close()
+		}
+		c.mu.Unlock()
+		c.wg.Wait()
+		if err := c.backlog.close(); err != nil {
+			c.log.Errorf("关闭积压队列失败: %v", err)
+			c.stopErr = err
+		}
+	})
+	return c.stopErr
+}
+
+func (c *Client) readLoop() {
+	defer c.wg.Done()
+	defer close(c.jobCh)
+
+	buf := c.bufPool.Get().([]byte)
 	for {
-		n, remoteAddr, err := c.Conn.ReadFromUDP(data)
+		n, addr, err := c.conn.ReadFromUDP(buf)
 		if err != nil {
-			Error(err)
-			c.state = 0 // 连接有异常更新连接状态
-			continue
+			c.bufPool.Put(buf)
+			select {
+			case <-c.stopCh:
+			default:
+				if !errors.Is(err, net.ErrClosed) {
+					c.ctr.addError()
+					c.log.Debugf("客户端读取失败: %v", err)
+					c.markDisconnected("读取错误")
+				}
+			}
+			return
 		}
-		c.SConn = remoteAddr
-		// Info("解包....size = ", n)
-		packet, err := PacketDecrypt(c.secretKey, data, n)
+		c.ctr.addReceived()
+		job := &clientJob{buf: buf, n: n, addr: cloneUDPAddr(addr)}
+		select {
+		case c.jobCh <- job:
+			buf = c.bufPool.Get().([]byte)
+		default:
+			c.ctr.addDropped()
+			c.bufPool.Put(buf)
+			buf = c.bufPool.Get().([]byte)
+		}
+	}
+}
+
+func (c *Client) workerLoop() {
+	defer c.wg.Done()
+	for job := range c.jobCh {
+		c.handleJob(job)
+		c.bufPool.Put(job.buf)
+	}
+}
+
+func (c *Client) handleJob(job *clientJob) {
+	if job.n < wireHeaderSize {
+		c.ctr.addError()
+		return
+	}
+	data := job.buf[:job.n]
+	cmd := commandCode(data[0])
+	bootstrap := data[12]&wireFlagBootstrap != 0
+
+	if bootstrap {
+		if cmd != commandReply {
+			c.ctr.addError()
+			return
+		}
+		key := bootstrapKeyFromSecret(c.cfg.secret)
+		pkt, err := openPacket(key, true, data, job.n)
 		if err != nil {
-			Error("错误的包 err:", err)
-			continue
+			c.ctr.addAuthFail()
+			return
 		}
-		go func() {
-			switch packet.Command {
-			// 来自server端的通知消息
-			case CommandNotice:
-				notice := &NoticeData{}
-				bErr := ByteToObj(packet.Data, &notice)
-				if bErr != nil {
-					Error("返回的包解析失败， err = ", err)
-				}
-				// 异步应答这个通知，然后处理执行通知
-				go func() {
-					notice.Response = []byte("ok")
-					b, e := ObjToByte(notice)
-					if e != nil {
-						Error("ObjToByte err = ", e)
-					}
-					pack, pErr := PacketEncoder(CommandNotice, c.name, c.sign, c.secretKey, b)
-					if pErr != nil {
-						Error(pErr)
-					}
-					c.Write(pack)
-				}()
-				if fn, ok := c.NoticeHandle[notice.Label]; ok {
-					fn(c, notice.Data)
-				}
+		c.handleConnectReply(pkt.Data)
+		return
+	}
 
-			// 来自server端的get请求
-			case CommandGet:
-				if c.sign != packet.Sign {
-					Info("未知主机认证!")
-					return
-				}
-				getData := &GetData{}
-				bErr := ByteToObj(packet.Data, &getData)
-				if bErr != nil {
-					Error("解析put err :", bErr)
-				}
-				if fn, ok := c.GetHandle[getData.Label]; ok {
-					code, rse := fn(c, getData.Param)
-					getData.Response = rse
-					gb, gbErr := ObjToByte(getData)
-					if gbErr != nil {
-						Error("对象转字节错误...")
-					}
-					c.ReplyGet(getData.Id, code, gb)
-				}
+	c.mu.RLock()
+	sess := c.session
+	c.mu.RUnlock()
+	if sess == nil {
+		c.ctr.addAuthFail()
+		return
+	}
+	pkt, err := openPacket(sess.key, false, data, job.n)
+	if err != nil {
+		c.ctr.addAuthFail()
+		return
+	}
+	if pkt.Command != cmd {
+		c.ctr.addError()
+		return
+	}
+	if !sess.recv.accept(pkt.Counter) {
+		c.ctr.addReplay()
+		return
+	}
 
-			case CommandReply:
-				reply := &Reply{}
-				bErr := ByteToObj(packet.Data, &reply)
-				if bErr != nil {
-					Error("返回的包解析失败， err = ", bErr)
-				}
-				switch CommandCode(reply.Type) {
-				case CommandConnect: // 连接包与心跳包的反馈会触发
-					// 存储签名
-					c.sign = string(reply.Data)
-					c.state = 1
-					// 将积压的数据进行发送
-					c.SendBacklog()
-				case CommandPut:
-					if c.sign != packet.Sign {
-						Error("未知主机认证!")
-						return
-					}
-					if reply.StateCode != 0 {
-						// 签名错误
-						Error("签名错误")
-						break
-					}
-					// 服务端以确认收到删除对应的数据
-					backlogDel(reply.CtxId)
+	switch pkt.Command {
+	case commandReply:
+		c.handleReply(pkt.Data)
+	case commandGet:
+		c.handleGetRequest(sess, pkt.Data)
+	case commandNotice:
+		c.handleNotice(sess, pkt.Data)
+	default:
+		c.ctr.addError()
+	}
+}
 
-				case CommandGet:
-					if c.sign != packet.Sign {
-						Error("未知主机认证!")
-						return
-					}
-					getData := &GetData{}
-					boErr := ByteToObj(reply.Data, &getData)
-					if boErr != nil {
-						Error("解析put err :", boErr)
-					}
-					getF, _ := GetDataMap.Load(getData.Id)
-					if getF != nil {
-						getF.(*GetData).Response = getData.Response
-						getF.(*GetData).ctxChan <- true
-					}
-				}
+func (c *Client) handleConnectReply(data []byte) {
+	// 已连接后忽略重复/重放的连接应答，避免攻击者用旧应答把会话密钥回退。
+	if atomic.LoadInt32(&c.state) == clientStateConnected {
+		return
+	}
+	var rep connectReplyPayload
+	if err := decodePayload(data, c.cfg.compression, &rep); err != nil {
+		c.ctr.addError()
+		return
+	}
+	key, err := sessionKeyFromSecret(c.cfg.secret, rep.SessionSalt)
+	if err != nil {
+		c.ctr.addError()
+		c.log.Errorf("派生会话密钥失败: %v", err)
+		return
+	}
+
+	c.mu.Lock()
+	already := atomic.LoadInt32(&c.state) == clientStateConnected
+	c.session = &clientSession{baseSession: newBaseSession(key)}
+	c.missed = 0
+	c.backoff = c.cfg.reconnectMin
+	c.pendingLoad = true
+	atomic.StoreInt32(&c.state, clientStateConnected)
+	atomic.StoreInt64(&c.lastReply, time.Now().UnixNano())
+	c.mu.Unlock()
+
+	if !already {
+		c.log.Infof("与服务端握手成功（%s）", c.host)
+	}
+}
+
+func (c *Client) handleReply(data []byte) {
+	var rep replyPayload
+	if err := decodePayload(data, c.cfg.compression, &rep); err != nil {
+		c.ctr.addError()
+		return
+	}
+	switch commandCode(rep.Type) {
+	case commandHeartbeat:
+		c.mu.Lock()
+		c.missed = 0
+		c.mu.Unlock()
+		atomic.StoreInt64(&c.lastReply, time.Now().UnixNano())
+	case commandPut:
+		c.onPutAck(rep.ID, rep.StateCode)
+	case commandGet:
+		c.getsMu.Lock()
+		pending, ok := c.gets[rep.ID]
+		c.getsMu.Unlock()
+		if !ok {
+			return
+		}
+		select {
+		case pending.ch <- serverGetResult{data: rep.Data, handlerCode: rep.HandlerCode, stateCode: rep.StateCode}:
+		default:
+			c.ctr.addDropped()
+		}
+	default:
+		c.ctr.addError()
+	}
+}
+
+func (c *Client) onPutAck(id int64, state uint8) {
+	c.mu.Lock()
+	delete(c.lastSent, id)
+	c.mu.Unlock()
+
+	switch state {
+	case stateCodeOK:
+		c.backlog.del(id)
+	case stateCodeBadReq:
+		// 服务端明确拒绝（如 label 未注册）：放弃该消息，避免积压无限重试。
+		c.backlog.del(id)
+		c.ctr.addError()
+		c.log.Errorf("服务端拒绝 Put（id=%d, state=%d），已放弃该消息", id, state)
+	default:
+		c.markDisconnected("PUT 应答认证失败")
+	}
+}
+
+func (c *Client) handleGetRequest(sess *clientSession, data []byte) {
+	var req getPayload
+	if err := decodePayload(data, c.cfg.compression, &req); err != nil {
+		c.ctr.addError()
+		return
+	}
+	if req.Label == "" || req.ID == 0 {
+		c.replyWith(sess, replyPayload{Type: uint8(commandGet), ID: req.ID, StateCode: stateCodeBadReq})
+		return
+	}
+	c.handleMu.RLock()
+	fn, ok := c.getHandles[req.Label]
+	c.handleMu.RUnlock()
+	if !ok {
+		c.log.Warnf("收到未注册的 get label=%q", req.Label)
+		c.replyWith(sess, replyPayload{Type: uint8(commandGet), ID: req.ID, StateCode: stateCodeBadReq})
+		return
+	}
+
+	resp := replyPayload{Type: uint8(commandGet), ID: req.ID, StateCode: stateCodeOK}
+	panicked := false
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				panicked = true
+				c.ctr.addError()
+				c.log.Errorf("get handler panic: %v", r)
 			}
 		}()
+		resp.HandlerCode, resp.Data = fn(c, req.Param)
+	}()
+	if panicked {
+		resp = replyPayload{Type: uint8(commandGet), ID: req.ID, StateCode: stateCodeBadReq}
 	}
+	c.replyWith(sess, resp)
 }
 
-func (c *Client) Close() {
-	if c.Conn == nil {
+func (c *Client) handleNotice(sess *clientSession, data []byte) {
+	var req noticePayload
+	if err := decodePayload(data, c.cfg.compression, &req); err != nil {
+		c.ctr.addError()
 		return
 	}
-	err := c.Conn.Close()
-	if err != nil {
-		Error(err.Error())
-	}
-}
-
-func (c *Client) Write(data []byte) {
-	_, err := c.Conn.Write(data)
-	if err != nil {
-		ErrorF("error write: %s", err.Error())
-	}
-}
-
-// Put client put
-// 向服务端发送数据，如果服务端未在线数据会被积压，等服务器恢复后积压数据会一并发送
-func (c *Client) Put(funcLabel string, data []byte) {
-	putData := PutData{
-		Label: funcLabel,
-		Id:    id(),
-		Body:  data,
-	}
-	// 数据被积压，占时保存
-	backlogAdd(putData.Id, putData)
-	// 未与servers端确认连接，不发送数据
-	if c.state != 1 {
+	if req.ID == 0 || req.Label == "" {
+		c.ctr.addError()
 		return
 	}
-	b, err := ObjToByte(putData)
-	if err != nil {
-		Error("ObjToByte err = ", err)
+	// 先 ACK（丢 ACK 时服务端会重发；重发不再重复执行业务）。
+	c.replyWith(sess, replyPayload{Type: uint8(commandNotice), ID: req.ID, StateCode: stateCodeOK})
+
+	if c.markNoticeSeen(req.ID) {
+		return
 	}
-	packet, err := PacketEncoder(CommandPut, c.name, c.sign, c.secretKey, b)
-	if err != nil {
-		Error(err)
+	c.handleMu.RLock()
+	fn, ok := c.noticeHandles[req.Label]
+	c.handleMu.RUnlock()
+	if !ok {
+		c.log.Warnf("收到未注册的 notice label=%q", req.Label)
+		return
 	}
-	c.Write(packet)
-}
-
-// 向服务端获取数据，指定一个超时时间，未应答就超时
-func (c *Client) get(timeOut int, funcLabel string, param []byte) ([]byte, error) {
-	getData := &GetData{
-		Label:    funcLabel,
-		Id:       id(),
-		Param:    param,
-		ctxChan:  make(chan bool),
-		Response: make([]byte, 0),
-	}
-	GetDataMap.Store(getData.Id, getData)
-	b, err := ObjToByte(getData)
-	if err != nil {
-		Error("ObjToByte err = ", err)
-	}
-	packet, err := PacketEncoder(CommandGet, c.name, c.sign, c.secretKey, b)
-	if err != nil {
-		Error(err)
-	}
-	c.Write(packet)
-	select {
-	case <-getData.ctxChan:
-		res := getData.Response
-		GetDataMap.Delete(getData.Id)
-		return res, nil
-	case <-time.After(time.Millisecond * time.Duration(timeOut)):
-		GetDataMap.Delete(getData.Id)
-		return nil, ErrSGetTimeOut(funcLabel, "servers", c.SConn.String())
-	}
-
-}
-
-// ReplyGet 返回put  state:0x0 成功   state:0x1 签名失败  state:2 业务层面的失败
-func (c *Client) ReplyGet(id int64, state int, data []byte) {
-	reply := &Reply{
-		Type:      int(CommandGet),
-		CtxId:     id,
-		Data:      data,
-		StateCode: state,
-	}
-	b, e := ObjToByte(reply)
-	if e != nil {
-		Error("打包数据失败, e= ", e)
-	}
-	data, err := PacketEncoder(CommandReply, c.name, c.sign, c.secretKey, b)
-	if err != nil {
-		Error(err)
-	}
-	c.Write(data)
-}
-
-func (c *Client) Get(funcLabel string, param []byte) ([]byte, error) {
-	return c.get(1000, funcLabel, param)
-}
-
-func (c *Client) GetTimeOut(funcLabel string, param []byte, timeOut int) ([]byte, error) {
-	return c.get(timeOut, funcLabel, param)
-}
-
-func (c *Client) GetHandleFunc(label string, f func(c *Client, param []byte) (int, []byte)) {
-	c.GetHandle[label] = f
-}
-
-func (c *Client) NoticeHandleFunc(label string, f func(c *Client, data []byte)) {
-	c.NoticeHandle[label] = f
-}
-
-// ConnectServers 请求连接服务器，获取签名
-// 内容是发送 Connect code
-func (c *Client) ConnectServers() {
-	data, err := PacketEncoder(CommandConnect, c.name, c.sign, c.secretKey, []byte(c.connectCode))
-	if err != nil {
-		Error(err)
-	}
-	c.Write(data)
-}
-
-func (c *Client) GetName() string {
-	return c.name
-}
-
-func (c *Client) DefaultClientName() {
-	c.name = DefaultClientName
-}
-
-func (c *Client) DefaultConnectCode() {
-	c.connectCode = DefaultConnectCode
-}
-
-func (c *Client) DefaultSecretKey() {
-	c.secretKey = DefaultSecretKey
-}
-
-// 时间轮，持续制定时间发送心跳包
-func (c *Client) timeWheel() {
-	go func() {
-		tTime := time.Duration(HeartbeatTime) // 时间轮5秒
-		for {
-			// 5s维护一个心跳，s端收到心跳会返回新的签名
-			timer := time.NewTimer(tTime * time.Second)
-			select {
-			case <-timer.C:
-				// 这个时候表示连接不存在
-				c.state = 0
-				data, err := PacketEncoder(CommandHeartbeat, c.name, c.sign, c.secretKey, []byte(c.connectCode))
-				if err != nil {
-					Error(err)
-				}
-				c.Write(data)
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				c.ctr.addError()
+				c.log.Errorf("notice handler panic: %v", r)
 			}
-		}
+		}()
+		fn(c, req.Data)
 	}()
 }
 
-// SendBacklog 发送积压的数据，
-func (c *Client) SendBacklog() {
-	backlog.Range(func(key, value any) bool {
-		if value == nil {
-			return true
-		}
-		b, err := ObjToByte(value.(PutData))
-		if err != nil {
-			Error("ObjToByte err = ", err)
-		}
-		packet, err := PacketEncoder(CommandPut, c.name, c.sign, c.secretKey, b)
-		if err != nil {
-			Error(err)
-		}
-		c.Write(packet)
+func (c *Client) replyWith(sess *clientSession, rep replyPayload) {
+	payload, err := encodePayload(rep, c.cfg.compression)
+	if err != nil {
+		c.ctr.addError()
+		return
+	}
+	wire, err := sess.seal(commandReply, c.cfg.name, payload, c.cfg.maxDatagram)
+	if err != nil {
+		c.ctr.addError()
+		return
+	}
+	c.mu.RLock()
+	conn := c.conn
+	c.mu.RUnlock()
+	if conn == nil {
+		return
+	}
+	if _, err := conn.Write(wire); err != nil {
+		c.ctr.addError()
+		c.markDisconnected("应答发送失败")
+		return
+	}
+	c.ctr.addSent()
+}
+
+func (c *Client) markNoticeSeen(id int64) bool {
+	c.seenMu.Lock()
+	defer c.seenMu.Unlock()
+	if _, ok := c.seen[id]; ok {
 		return true
-	})
-	// 如果存在持久化积压数据则进行发送
-	BacklogLoad()
+	}
+	c.seen[id] = struct{}{}
+	c.seenOrder = append(c.seenOrder, id)
+	if len(c.seenOrder) > dedupWindowSize {
+		oldest := c.seenOrder[0]
+		c.seenOrder = c.seenOrder[1:]
+		delete(c.seen, oldest)
+	}
+	return false
+}
+
+// ---- 状态机 / 心跳 / 重连 ----
+
+func (c *Client) livenessLoop() {
+	defer c.wg.Done()
+	// tick 取「心跳周期」与「重连最小退避」中较小者：既保证心跳按时发送，
+	// 也让断线后的重连尝试不受 5s 心跳周期拖累。
+	tick := c.cfg.heartbeat
+	if c.cfg.reconnectMin < tick {
+		tick = c.cfg.reconnectMin
+	}
+	if tick < 20*time.Millisecond {
+		tick = 20 * time.Millisecond
+	}
+	ticker := time.NewTicker(tick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.stopCh:
+			return
+		case now := <-ticker.C:
+			c.livenessTick(now)
+		}
+	}
+}
+
+func (c *Client) livenessTick(now time.Time) {
+	switch atomic.LoadInt32(&c.state) {
+	case clientStateConnecting:
+		c.mu.RLock()
+		due := !now.Before(c.nextAttempt)
+		c.mu.RUnlock()
+		if due {
+			c.sendConnect()
+		}
+	case clientStateConnected:
+		c.mu.RLock()
+		missed := c.missed
+		lastHeartbeat := c.lastHeartbeat
+		c.mu.RUnlock()
+		if missed >= maxMissedHeartbeats {
+			c.markDisconnected("心跳回包超时")
+			return
+		}
+		if now.Sub(lastHeartbeat) < c.cfg.heartbeat {
+			return
+		}
+		c.mu.Lock()
+		c.missed++
+		c.lastHeartbeat = now
+		c.mu.Unlock()
+		c.sendHeartbeat()
+	}
+}
+
+func (c *Client) sendConnect() {
+	payload := []byte(c.cfg.connectCode)
+	wire, err := sealPacket(bootstrapKeyFromSecret(c.cfg.secret), true, commandConnect, c.cfg.name, 0, payload, c.cfg.maxDatagram)
+	if err != nil {
+		c.ctr.addError()
+		c.log.Errorf("封连接包失败: %v", err)
+		return
+	}
+
+	c.mu.Lock()
+	conn := c.conn
+	backoff := c.backoff
+	next := c.backoff * 2
+	if next > c.cfg.reconnectMax {
+		next = c.cfg.reconnectMax
+	}
+	c.backoff = next
+	c.nextAttempt = time.Now().Add(backoff)
+	c.mu.Unlock()
+
+	if conn == nil {
+		return
+	}
+	if _, err := conn.Write(wire); err != nil {
+		c.ctr.addError()
+		c.log.Debugf("发送连接包失败: %v", err)
+		return
+	}
+	c.ctr.addSent()
+}
+
+func (c *Client) sendHeartbeat() {
+	c.mu.RLock()
+	sess := c.session
+	conn := c.conn
+	c.mu.RUnlock()
+	if sess == nil || conn == nil {
+		c.markDisconnected("心跳时无会话")
+		return
+	}
+	wire, err := sess.seal(commandHeartbeat, c.cfg.name, nil, c.cfg.maxDatagram)
+	if err != nil {
+		c.ctr.addError()
+		return
+	}
+	if _, err := conn.Write(wire); err != nil {
+		c.ctr.addError()
+		c.markDisconnected("心跳发送失败")
+		return
+	}
+	c.ctr.addSent()
+}
+
+func (c *Client) markDisconnected(reason string) {
+	c.mu.Lock()
+	if atomic.LoadInt32(&c.state) == clientStateClosed {
+		c.mu.Unlock()
+		return
+	}
+	wasConnected := atomic.LoadInt32(&c.state) == clientStateConnected
+	c.session = nil
+	c.missed = 0
+	atomic.StoreInt32(&c.state, clientStateConnecting)
+	c.nextAttempt = time.Now()
+	c.mu.Unlock()
+	if wasConnected {
+		c.log.Warnf("连接断开（%s），开始重连", reason)
+	}
+}
+
+// ---- 积压补发 ----
+
+func (c *Client) drainLoop() {
+	defer c.wg.Done()
+	interval := c.cfg.heartbeat / 2
+	if interval < 50*time.Millisecond {
+		interval = 50 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.stopCh:
+			return
+		case now := <-ticker.C:
+			c.drainOnce(now)
+		}
+	}
+}
+
+func (c *Client) drainOnce(now time.Time) {
+	if !c.Connected() {
+		return
+	}
+	// 连接（或重连）建立后重新载入磁盘上未确认的积压，覆盖「运行期 flush 到磁盘、
+	// 之后断线」的数据；load 会跳过已确认 ID，不会重放旧消息。
+	c.mu.Lock()
+	needLoad := c.pendingLoad
+	if needLoad {
+		c.pendingLoad = false
+	}
+	c.mu.Unlock()
+	if needLoad {
+		if n, err := c.backlog.load(); err != nil {
+			c.ctr.addError()
+			c.log.Errorf("重连后加载磁盘积压失败: %v", err)
+		} else if n > 0 {
+			c.log.Infof("重连后从磁盘恢复积压 %d 条", n)
+		}
+	}
+	resendAfter := c.cfg.heartbeat / 2
+	if resendAfter < 50*time.Millisecond {
+		resendAfter = 50 * time.Millisecond
+	}
+	for _, item := range c.backlog.pending(c.cfg.backlogBatch) {
+		c.mu.RLock()
+		last, sent := c.lastSent[item.ID]
+		c.mu.RUnlock()
+		if sent && now.Sub(last) < resendAfter {
+			continue
+		}
+		if !c.sendPut(item) {
+			return
+		}
+	}
+}
+
+// sendPut 发送一条积压项；返回 false 表示连接已不可用、应停止本轮补发。
+func (c *Client) sendPut(item backlogItem) bool {
+	c.mu.RLock()
+	sess := c.session
+	conn := c.conn
+	c.mu.RUnlock()
+	if sess == nil || conn == nil {
+		return false
+	}
+	wire, err := sess.seal(commandPut, c.cfg.name, item.Body, c.cfg.maxDatagram)
+	if err != nil {
+		c.ctr.addError()
+		if errors.Is(err, ErrPacketTooLarge) {
+			// 超长消息不可能发出：丢弃并记录，避免毒化整个积压队列。
+			c.backlog.del(item.ID)
+			c.mu.Lock()
+			delete(c.lastSent, item.ID)
+			c.mu.Unlock()
+			c.log.Errorf("积压项 %d（label=%q）超过 maxDatagram，已丢弃", item.ID, item.Label)
+		}
+		return true
+	}
+	if _, err := conn.Write(wire); err != nil {
+		c.ctr.addError()
+		c.markDisconnected("补发写入失败")
+		return false
+	}
+	c.ctr.addSent()
+	c.mu.Lock()
+	c.lastSent[item.ID] = time.Now()
+	c.mu.Unlock()
+	return true
+}
+
+// ---- 业务 API ----
+
+// Put 上报数据：先入实例积压，再在已连接时立即发送；确认由服务端 ACK 驱动。
+// 超过 maxDatagram 的消息直接返回 ErrPacketTooLarge（PLAN.md C12：不静默发送）。
+func (c *Client) Put(label string, data []byte) error {
+	if label == "" {
+		return fmt.Errorf("%w: put label 不能为空", ErrInvalidArgument)
+	}
+	if atomic.LoadInt32(&c.state) == clientStateClosed {
+		return ErrClosed
+	}
+	id := c.ids.nextID()
+	payload, err := encodePayload(putPayload{Label: label, ID: id, Body: data}, c.cfg.compression)
+	if err != nil {
+		return err
+	}
+	if len(payload)+wireHeaderSize+wireTagSize > c.cfg.maxDatagram {
+		return fmt.Errorf("%w: 负载 %d 字节超过上限 %d", ErrPacketTooLarge, len(payload), c.cfg.maxDatagram-wireHeaderSize-wireTagSize)
+	}
+	if err := c.backlog.add(backlogItem{ID: id, Label: label, Body: payload}); err != nil {
+		return err
+	}
+	if c.Connected() {
+		c.sendPut(backlogItem{ID: id, Label: label, Body: payload})
+	}
+	return nil
+}
+
+// Get 向服务端发起请求-响应；未连接时快速失败（不再阻塞直到超时）。
+func (c *Client) Get(label string, param []byte) ([]byte, error) {
+	return c.GetTimeout(label, param, c.cfg.getTimeout)
+}
+
+// GetTimeout 指定超时地向服务端发起请求。
+func (c *Client) GetTimeout(label string, param []byte, timeout time.Duration) ([]byte, error) {
+	if label == "" {
+		return nil, fmt.Errorf("%w: get label 不能为空", ErrInvalidArgument)
+	}
+	if !c.Connected() {
+		return nil, fmt.Errorf("%w: 尚未与服务端建立会话", ErrNotConnected)
+	}
+	if timeout <= 0 {
+		timeout = c.cfg.getTimeout
+	}
+
+	id := c.ids.nextID()
+	payload, err := encodePayload(getPayload{Label: label, ID: id, Param: param}, c.cfg.compression)
+	if err != nil {
+		return nil, err
+	}
+
+	c.mu.RLock()
+	sess := c.session
+	conn := c.conn
+	c.mu.RUnlock()
+	if sess == nil || conn == nil {
+		return nil, fmt.Errorf("%w: 会话不可用", ErrNotConnected)
+	}
+
+	pending := &clientGetPending{ch: make(chan serverGetResult, 1)}
+	c.getsMu.Lock()
+	c.gets[id] = pending
+	c.getsMu.Unlock()
+	defer func() {
+		c.getsMu.Lock()
+		delete(c.gets, id)
+		c.getsMu.Unlock()
+	}()
+
+	wire, err := sess.seal(commandGet, c.cfg.name, payload, c.cfg.maxDatagram)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := conn.Write(wire); err != nil {
+		c.ctr.addError()
+		c.markDisconnected("GET 发送失败")
+		return nil, fmt.Errorf("beacon-tower: 发送 Get 失败: %w", err)
+	}
+	c.ctr.addSent()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case r := <-pending.ch:
+		if r.stateCode != stateCodeOK {
+			return nil, fmt.Errorf("%w: state=%d handlerCode=%d", ErrRemoteError, r.stateCode, r.handlerCode)
+		}
+		return r.data, nil
+	case <-timer.C:
+		return nil, fmt.Errorf("%w: Get label=%q", ErrTimeout, label)
+	case <-c.stopCh:
+		return nil, ErrClosed
+	}
+}
+
+// GetHandleFunc 注册处理「服务端向客户端 Get」的处理器；重复注册返回 ErrHandlerExists。
+func (c *Client) GetHandleFunc(label string, fn ClientGetFunc) error {
+	if label == "" || fn == nil {
+		return fmt.Errorf("%w: get 参数非法", ErrInvalidArgument)
+	}
+	c.handleMu.Lock()
+	defer c.handleMu.Unlock()
+	if _, ok := c.getHandles[label]; ok {
+		return fmt.Errorf("%w: get label %q", ErrHandlerExists, label)
+	}
+	c.getHandles[label] = fn
+	return nil
+}
+
+// NoticeHandleFunc 注册处理服务端下发的 Notice；重复注册返回 ErrHandlerExists。
+func (c *Client) NoticeHandleFunc(label string, fn ClientNoticeFunc) error {
+	if label == "" || fn == nil {
+		return fmt.Errorf("%w: notice 参数非法", ErrInvalidArgument)
+	}
+	c.handleMu.Lock()
+	defer c.handleMu.Unlock()
+	if _, ok := c.noticeHandles[label]; ok {
+		return fmt.Errorf("%w: notice label %q", ErrHandlerExists, label)
+	}
+	c.noticeHandles[label] = fn
+	return nil
 }

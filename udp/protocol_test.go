@@ -1,203 +1,144 @@
 package udp
 
-// v0.0.3 编解码 / 压缩 / 加密的 characterization 测试。
-// 只锁定「确实可用」的行为；已知缺陷放在 knownbugs_test.go。
+// 负载编解码（JSON + 可选 zlib）的测试，覆盖 PLAN.md C12 的错误返回与 zip bomb 上限。
 
 import (
 	"bytes"
 	"math/rand"
+	"sync"
 	"testing"
 )
 
-const testSecret = "12345678"
-
-func mustEncode(t *testing.T, cmd CommandCode, name, sign string, payload []byte) []byte {
-	t.Helper()
-	wire, err := PacketEncoder(cmd, name, sign, testSecret, payload)
-	if err != nil {
-		t.Fatalf("PacketEncoder(%v, %q, %q, %dB) 失败: %v", cmd, name, sign, len(payload), err)
+func TestPayloadRoundTripCompression(t *testing.T) {
+	payloads := []putPayload{
+		{Label: "put", ID: 1, Body: nil},
+		{Label: "put", ID: 2, Body: []byte("hello")},
+		{Label: "put", ID: 3, Body: bytes.Repeat([]byte("0123456789"), 100)},
 	}
-	return wire
-}
-
-func TestPacketRoundTrip(t *testing.T) {
-	cases := []struct {
-		name    string
-		cmd     CommandCode
-		payload []byte
-	}{
-		{"空负载", CommandPut, nil},
-		{"连接码", CommandConnect, []byte("c")},
-		{"小负载", CommandPut, []byte("hello")},
-		{"通知", CommandNotice, []byte("notice-body-1234567890")},
-		{"1KB可压缩", CommandGet, bytes.Repeat([]byte("abcdef"), 170)},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			wire := mustEncode(t, tc.cmd, "node1", "abcdefg", tc.payload)
-			if len(wire) > 555 {
-				t.Fatalf("常规负载编码后 wire=%d，超出 UDP 读缓冲约定", len(wire))
-			}
-			pkt, err := PacketDecrypt(testSecret, wire, len(wire))
+	for _, compress := range []bool{true, false} {
+		for _, want := range payloads {
+			data, err := encodePayload(want, compress)
 			if err != nil {
-				t.Fatalf("PacketDecrypt 往返失败: %v", err)
+				t.Fatalf("encodePayload(compress=%v): %v", compress, err)
 			}
-			if pkt.Command != tc.cmd {
-				t.Errorf("Command = %#x，期望 %#x", pkt.Command, tc.cmd)
+			var got putPayload
+			if err := decodePayload(data, compress, &got); err != nil {
+				t.Fatalf("decodePayload(compress=%v): %v", compress, err)
 			}
-			if pkt.Name != "node1  " {
-				t.Errorf("Name = %q，期望 %q（7 字节补位）", pkt.Name, "node1  ")
+			if got.Label != want.Label || got.ID != want.ID || !bytes.Equal(got.Body, want.Body) {
+				t.Fatalf("roundtrip mismatch (compress=%v): got %+v want %+v", compress, got, want)
 			}
-			if !bytes.Equal(pkt.Data, tc.payload) {
-				t.Errorf("Data = %q，期望 %q", pkt.Data, tc.payload)
-			}
-		})
+		}
 	}
 }
 
-func TestPacketEncoderNameRules(t *testing.T) {
-	wire := mustEncode(t, CommandPut, "", "abcdefg", []byte("x"))
-	pkt, err := PacketDecrypt(testSecret, wire, len(wire))
+func TestPayloadDecodeRejectsCorruption(t *testing.T) {
+	valid, err := encodePayload(putPayload{Label: "a", ID: 1, Body: []byte("x")}, true)
 	if err != nil {
-		t.Fatalf("解密失败: %v", err)
+		t.Fatalf("encodePayload: %v", err)
 	}
-	if pkt.Name != "0000000" {
-		t.Errorf("空 name 应编码为 %q，实际 %q", "0000000", pkt.Name)
+	if err := decodePayload(append(valid, 0xff), true, &putPayload{}); err != nil {
+		t.Logf("追加尾字节后仍解码成功（zlib 容错，可接受）: %v", err)
 	}
 
-	wire = mustEncode(t, CommandPut, "1234567", "abcdefg", []byte("x"))
-	pkt, err = PacketDecrypt(testSecret, wire, len(wire))
+	raw, err := encodePayload(putPayload{Label: "a", ID: 1}, false)
 	if err != nil {
-		t.Fatalf("解密失败: %v", err)
+		t.Fatalf("encodePayload: %v", err)
 	}
-	if pkt.Name != "1234567" {
-		t.Errorf("7 字节 name 应原样保留，实际 %q", pkt.Name)
+	var dst putPayload
+	if err := decodePayload(raw, false, &dst); err != nil {
+		t.Fatalf("不压缩的合法负载解码失败: %v", err)
 	}
 
-	if _, err = PacketEncoder(CommandPut, "12345678", "abcdefg", testSecret, []byte("x")); err != ErrNmeLengthAbove {
-		t.Errorf("8 字节 name 应返回 ErrNmeLengthAbove，实际 %v", err)
+	if err := decodePayload([]byte("not-json"), false, &dst); err == nil {
+		t.Fatal("非法 JSON 应返回错误")
+	}
+	if err := decodePayload([]byte{0x78, 0x9c, 0x00, 0x00}, true, &dst); err == nil {
+		t.Fatal("非法 zlib 流应返回错误")
 	}
 }
 
-func TestPacketEncoderSignRules(t *testing.T) {
-	for _, tc := range []struct{ sign, want string }{
-		{"abcdefg", "abcdefg"},
-		{"ab", "0000000"},
-		{"", "0000000"},
-	} {
-		wire := mustEncode(t, CommandPut, "node1", tc.sign, []byte("x"))
-		pkt, err := PacketDecrypt(testSecret, wire, len(wire))
-		if err != nil {
-			t.Fatalf("sign=%q 解密失败: %v", tc.sign, err)
-		}
-		if pkt.Sign != tc.want {
-			t.Errorf("sign=%q 编码为 %q，期望 %q", tc.sign, pkt.Sign, tc.want)
-		}
+// TestDecompressBombLimit 验证解压后超过 maxDecompressedSize 时返回错误而不是吃满内存。
+func TestDecompressBombLimit(t *testing.T) {
+	big := make([]byte, maxDecompressedSize+1024)
+	rnd := rand.New(rand.NewSource(7))
+	if _, err := rnd.Read(big); err != nil {
+		t.Fatalf("生成随机数据失败: %v", err)
 	}
-}
-
-func TestPacketDecryptErrorCases(t *testing.T) {
-	if _, err := PacketDecrypt(testSecret, nil, 0); err != ErrNonePacket {
-		t.Errorf("空包应返回 ErrNonePacket，实际 %v", err)
-	}
-	if _, err := PacketDecrypt(testSecret, bytes.Repeat([]byte("a"), 14), 14); err != ErrNonePacket {
-		t.Errorf("14 字节包应返回 ErrNonePacket，实际 %v", err)
-	}
-	if _, err := PacketDecrypt(testSecret, bytes.Repeat([]byte("a"), 15), 15); err == nil {
-		t.Error("只有头、没有负载的包应解密失败")
-	}
-
-	garbage := make([]byte, 64)
-	if _, err := rand.New(rand.NewSource(7)).Read(garbage); err != nil {
-		t.Fatalf("生成垃圾包失败: %v", err)
-	}
-	if _, err := PacketDecrypt(testSecret, garbage, len(garbage)); err == nil {
-		t.Error("随机垃圾字节应解密失败")
-	}
-
-	wire := mustEncode(t, CommandPut, "node1", "abcdefg", []byte("hello"))
-	if _, err := PacketDecrypt("87654321", wire, len(wire)); err == nil {
-		t.Error("错误密钥应解密失败")
-	}
-	if _, err := PacketDecrypt(testSecret, wire[:len(wire)-3], len(wire)-3); err == nil {
-		t.Error("截断的包应解密失败")
-	}
-}
-
-func TestZlibRoundTrip(t *testing.T) {
-	for _, payload := range [][]byte{nil, []byte("a"), bytes.Repeat([]byte("compress-me-"), 100)} {
-		compressed := ZlibCompress(payload)
-		got, err := ZlibDecompress(compressed)
-		if err != nil {
-			t.Fatalf("zlib 往返失败: %v", err)
-		}
-		if !bytes.Equal(got, payload) {
-			t.Errorf("zlib 往返数据不一致: got %q want %q", got, payload)
-		}
-	}
-}
-
-func TestGzipRoundTrip(t *testing.T) {
-	for _, payload := range [][]byte{nil, []byte("a"), bytes.Repeat([]byte("compress-me-"), 100)} {
-		compressed := GzipCompress(payload)
-		got, err := GzipDecompress(compressed)
-		if err != nil {
-			t.Fatalf("gzip 往返失败: %v", err)
-		}
-		if !bytes.Equal(got, payload) {
-			t.Errorf("gzip 往返数据不一致: got %q want %q", got, payload)
-		}
-	}
-}
-
-func TestDESECBRoundTrip(t *testing.T) {
-	key := []byte("12345678")
-	for _, payload := range [][]byte{nil, []byte("hello"), bytes.Repeat([]byte("des"), 100)} {
-		enc := DesECBEncrypt(payload, key)
-		got := DesECBDecrypt(enc, key)
-		if !bytes.Equal(got, payload) {
-			t.Errorf("DES-ECB 往返数据不一致: got %q want %q", got, payload)
-		}
-	}
-}
-
-func TestDESECBInvalidKeyAndData(t *testing.T) {
-	// 7 字节密钥：des.NewCipher 返回错误，函数返回 nil 而不 panic。
-	if got := DesECBEncrypt([]byte("hello"), []byte("1234567")); got != nil {
-		t.Error("非法密钥的加密结果应为 nil")
-	}
-	if got := DesECBDecrypt([]byte("hello"), []byte("1234567")); got != nil {
-		t.Error("非法密钥的解密结果应为 nil")
-	}
-	// 空数据解密不能 panic（pkcs5UnPadding 依赖 recover 兜底）。
-	if got := DesECBDecrypt(nil, []byte("12345678")); got != nil {
-		t.Errorf("空数据解密应返回 nil，实际 %q", got)
-	}
-	// 非法密文（尾部填充字节越界）不能 panic。
-	if got := DesECBDecrypt(bytes.Repeat([]byte{0xff}, 16), []byte("12345678")); got != nil {
-		t.Logf("非法密文解密返回 %q（不 panic 即可）", got)
-	}
-}
-
-type jsonSample struct {
-	A string `json:"a"`
-	B int    `json:"b"`
-}
-
-func TestJSONObjByteRoundTrip(t *testing.T) {
-	in := jsonSample{A: "hello", B: 42}
-	b, err := ObjToByte(in)
+	compressed, err := compressPayload(big)
 	if err != nil {
-		t.Fatalf("ObjToByte: %v", err)
+		t.Fatalf("compressPayload: %v", err)
 	}
-	var out jsonSample
-	if err := ByteToObj(b, &out); err != nil {
-		t.Fatalf("ByteToObj: %v", err)
+	if _, err := decompressPayload(compressed); err == nil {
+		t.Fatal("解压后超过上限应返回错误")
 	}
-	if out != in {
-		t.Errorf("JSON 往返不一致: got %+v want %+v", out, in)
+}
+
+func TestPayloadCodecConcurrent(t *testing.T) {
+	body := bytes.Repeat([]byte("concurrent-codec-"), 16)
+	want := putPayload{Label: "p", ID: 42, Body: body}
+	encoded, err := encodePayload(want, true)
+	if err != nil {
+		t.Fatalf("encodePayload: %v", err)
 	}
-	if err := ByteToObj([]byte("not-json"), &out); err == nil {
-		t.Error("非法 JSON 应返回错误")
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				// 复用同一个 encoded 输入，验证解压/解码路径无共享状态。
+				var got putPayload
+				if err := decodePayload(encoded, true, &got); err != nil {
+					errCh <- err
+					return
+				}
+				if got.ID != want.ID || !bytes.Equal(got.Body, want.Body) {
+					errCh <- ErrInvalidArgument
+					return
+				}
+				// 同时验证压缩器池在并发下可用。
+				if _, err := encodePayload(got, true); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}()
 	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("并发编解码失败: %v", err)
+	}
+}
+
+func TestPayloadStructRoundTrip(t *testing.T) {
+	for _, compress := range []bool{true, false} {
+		var gp getPayload
+		if err := roundTripPayload(getPayload{Label: "g", ID: 7, Param: []byte("p")}, &gp, compress); err != nil {
+			t.Fatalf("getPayload roundtrip(compress=%v): %v", compress, err)
+		}
+		var n noticePayload
+		if err := roundTripPayload(noticePayload{Label: "n", ID: 8, Data: []byte("d")}, &n, compress); err != nil {
+			t.Fatalf("noticePayload roundtrip(compress=%v): %v", compress, err)
+		}
+		var r replyPayload
+		if err := roundTripPayload(replyPayload{Type: uint8(commandGet), ID: 9, HandlerCode: 3, Data: []byte("r")}, &r, compress); err != nil {
+			t.Fatalf("replyPayload roundtrip(compress=%v): %v", compress, err)
+		}
+		var cr connectReplyPayload
+		if err := roundTripPayload(connectReplyPayload{SessionSalt: bytes.Repeat([]byte{1}, 8)}, &cr, compress); err != nil {
+			t.Fatalf("connectReplyPayload roundtrip(compress=%v): %v", compress, err)
+		}
+	}
+}
+
+func roundTripPayload(in, out interface{}, compress bool) error {
+	enc, err := encodePayload(in, compress)
+	if err != nil {
+		return err
+	}
+	return decodePayload(enc, compress, out)
 }

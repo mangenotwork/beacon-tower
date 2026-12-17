@@ -1,0 +1,119 @@
+package udp
+
+import (
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// ClientInfo 是 Put 回调里可拿到的对端信息。
+type ClientInfo struct {
+	Name        string
+	Addr        *net.UDPAddr
+	Interactive int64
+	PacketSize  int
+}
+
+// ClientConnInfo 是在线表条目（对外只读快照）。
+type ClientConnInfo struct {
+	Name        string
+	Online      bool
+	IP          string
+	Addr        string
+	LastTime    int64
+	DiscardTime int64
+}
+
+// NoticeRetry 描述一次 Notice 的重试策略；nil 表示使用实例默认配置。
+type NoticeRetry struct {
+	MaxRetry      int
+	RetryInterval time.Duration
+}
+
+// NoticeResult 描述一次 Notice / NoticeAll 的逐目标结果（PLAN.md C8：
+// 广播不再是「全成功或一句超时」，而是能定位哪些节点没收到）。
+type NoticeResult struct {
+	Total  int
+	Acked  []string
+	Failed []string
+}
+
+// Stats 是实例运行统计快照（只读，用于排障与监控）。
+type Stats struct {
+	PacketsReceived uint64
+	PacketsSent     uint64
+	PacketsDropped  uint64
+	PacketErrors    uint64
+	AuthFailures    uint64
+	Replays         uint64
+}
+
+// counters 是实例级原子计数器。
+type counters struct {
+	received uint64
+	sent     uint64
+	dropped  uint64
+	errors   uint64
+	authFail uint64
+	replays  uint64
+}
+
+func (c *counters) addReceived() { atomic.AddUint64(&c.received, 1) }
+func (c *counters) addSent()     { atomic.AddUint64(&c.sent, 1) }
+func (c *counters) addDropped()  { atomic.AddUint64(&c.dropped, 1) }
+func (c *counters) addError()    { atomic.AddUint64(&c.errors, 1) }
+func (c *counters) addAuthFail() { atomic.AddUint64(&c.authFail, 1) }
+func (c *counters) addReplay()   { atomic.AddUint64(&c.replays, 1) }
+
+func (c *counters) snapshot() Stats {
+	return Stats{
+		PacketsReceived: atomic.LoadUint64(&c.received),
+		PacketsSent:     atomic.LoadUint64(&c.sent),
+		PacketsDropped:  atomic.LoadUint64(&c.dropped),
+		PacketErrors:    atomic.LoadUint64(&c.errors),
+		AuthFailures:    atomic.LoadUint64(&c.authFail),
+		Replays:         atomic.LoadUint64(&c.replays),
+	}
+}
+
+// 处理器类型（注册重复时返回 ErrHandlerExists，不再 panic：PLAN.md C12）。
+type ServersPutFunc func(s *Servers, c *ClientInfo, body []byte)
+type ServersGetFunc func(s *Servers, param []byte) (int, []byte)
+type ClientGetFunc func(c *Client, param []byte) (int, []byte)
+type ClientNoticeFunc func(c *Client, data []byte)
+
+// dedupSet 是固定容量的 msgID 去重集合（并发安全）。
+// 服务端按客户端名称维护，因此断线重连后仍能识别重复投递（PLAN.md C10）。
+type dedupSet struct {
+	mu    sync.Mutex
+	seen  map[int64]struct{}
+	order []int64
+	max   int
+}
+
+func newDedupSet(max int) *dedupSet {
+	if max <= 0 {
+		max = dedupWindowSize
+	}
+	return &dedupSet{seen: make(map[int64]struct{}), max: max}
+}
+
+// mark 返回 true 表示该 ID 已出现过。
+func (d *dedupSet) mark(id int64) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if _, ok := d.seen[id]; ok {
+		return true
+	}
+	d.seen[id] = struct{}{}
+	d.order = append(d.order, id)
+	if len(d.order) > d.max {
+		oldest := d.order[0]
+		d.order = d.order[1:]
+		delete(d.seen, oldest)
+	}
+	return false
+}
+
+const dedupWindowSize = 4096

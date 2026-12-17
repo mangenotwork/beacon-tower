@@ -395,6 +395,36 @@
 
 **进入迭代 1 前的输入**：把 C1–C15 拆成 issue；对 D1–D10 拍板（尤其 D3/D4/D5/D6）；`ClientDiscard` 真实时间轮超时路径目前仍缺用例（需 REL-02 可停止的 Run 才方便测）。
 
+## 12. v0.1.0 缺陷修复记录（2026-12-17，已完成）
+
+**结论**：§1.3 的 **C1–C15 全部修复**。库从「能跑通的 UDP 协议实现」升级为「可嵌入宿主、可回归、弱网可用」的 v0.1.0 基线。
+
+**主要交付**
+
+| 类别 | 内容 |
+| --- | --- |
+| 线格式与安全 | `udp/wire.go`：15B 头（cmd/name/counter/flags/reserved）+ AES-256-GCM、SHA-256→HMAC 密钥派生、每包 counter + 64 位重放窗口、bootstrap 握手盐；`crypto/rand` 全量替代 `math/rand`，DES-ECB/明文 sign 移除 |
+| 并发与生命周期 | `servers.go`/`client.go` 重写：实例级锁/原子状态、固定 worker pool + 有界队列、Start/Run/Wait/Stop、显式连接状态机 + 重连退避，移除信号接管与 `os.Exit` |
+| 可靠性 | 实例级积压（`backlog.go` 长度+CRC32+JSON、崩溃安全、compact 保留未确认记录）、按批次限速补发、服务端 name+msgID 去重（跨重连）、客户端 Notice 去重、Notice 逐目标 ACK + 部分成功 `NoticeResult` |
+| 配置与 DX | `config.go` 全量 Option、`log.go` 可注入 Logger 且凭据脱敏、`id.go` 标准雪花、`errors.go` 可判定错误、`types.go` 收口 API；删除包级全局与内部导出符号 |
+| 测试 | 9 个测试文件重写 + `internal/testproxy`；集成覆盖多客户端隔离/确定性丢包/ACK 丢失去重/Notice 重试/服务端重启/停机积压恢复；fuzz 覆盖 AEAD 解包 |
+| 文档/CI | README 按新 API 重写；`docs/bench-baseline.md` 记录新基线与 C1–C15 验证；CI 的 fuzz target 更新为 `FuzzOpenPacketSession`，集成测试可在 `-race` 下运行 |
+
+**验证结果**：`go vet ./...` 通过；`go test ./... -count=3` 全绿（约 6s）；覆盖率 udp 73.5% / testproxy 88.5%。关键指标对比 v0.0.3：端到端 Put **2,419 → 29,918 put/s**；丢包补发 **4.79s → ≈100ms**；ACK 丢失业务重复执行 **2 次 → 1 次**；ID 突发唯一性 **11/10万 → 20万/20万**。详见 [docs/bench-baseline.md](./docs/bench-baseline.md)。
+
+### 12.1 需求完成状态（v0.1 范围）
+
+- 已完成：REL-01/02/03/04/07/08/10/11/12/13、SEC-01/02/03/04/05、DX-01/04/05、PERF-01/02（zlib writer 池化）、PERF-04（benchmark）、OBS-01（Stats）、ENG-01（测试骨架）、ENG-03（CI 更新）。
+- 部分完成：REL-05（改用 flags/counter + AEAD，未加 magic/version 字段）、DX-03（注册返回 error/panic 回 badReq，Put handler 仍无返回值）、DX-06（README/GoDoc 已重写，示例待 v0.3）、OBS-03（结构化文本日志，未加包轨迹）。
+- 未开始（后续版本）：SEC-06（服务端身份双向认证，v0.2）、REL-06（分片重组，v0.2）、REL-09（顺序语义，v0.2）、DX-02（Context API，v0.3）、DX-07（Set 应答/Ping/Get 指定 ClientInfo，v0.3）、OBS-02/04、TRANS-01、子模块 `udp/v0.1.0` tag 与 CI 首推验证。
+
+### 12.2 破坏性变更（迁移必读）
+
+1. **线格式不兼容 v0.0.3**：AEAD + counter + AAD，双端必须同时升级；旧客户端连新服务端会被认证拒绝。
+2. **API 变更**：`SetServersConf`/`SetClientConf` → 函数式 Option；`Run` 不再接管信号且返回 error，新增 `Start/Wait/Stop`；`Client.Put` 返回 error；`Get` 超时参数改为 `time.Duration`；`Notice` 返回 `(NoticeResult, error)`；`SetNoticeRetry` 移除；`OnLineTable` 键改为 `name@addr`；导出的内部实现与包级全局 map（`PacketEncoder`/`DesECB*`/`Sign*`/`GetDataMap`/`NoticeDataMap`/`LogClose`/`BacklogLoad`）移除。
+3. **积压持久化默认关闭**：需 `WithBacklogDir(dir)` 显式开启；只读写配置目录/文件，不再扫描当前目录 `*.udb`。
+4. **默认凭据保留但明确警告**：`connectCode=c` / `secret=12345678` 仅用于开发，日志只提示「默认凭据不安全」，不打印取值。
+
 ## 附录 A：旧 TODOLIST 与新需求映射
 
 | 旧 TODO（`TODOLIST.md`） | 归入 | 版本 |

@@ -97,22 +97,15 @@ jobs:
         working-directory: udp
         run: go vet ./...
 
-      # Linux/macOS：带 race + 覆盖率；Windows 上没有 cgo/gcc，-race 不可用
+      # Linux/macOS：带 race + 覆盖率（v0.1 起集成测试已可在 -race 下运行）；
+      # Windows runner 默认无 cgo/gcc，-race 不可用，只跑普通测试。
       - name: Test udp (race + coverage)
         if: runner.os != 'Windows'
         working-directory: udp
-        run: go test -race -covermode=atomic -coverprofile=coverage.out ./...
+        run: go test -race -covermode=atomic -coverprofile=coverage.out -timeout 300s ./...
 
       - name: Test udp (Windows, no race)
         if: runner.os == 'Windows'
-        working-directory: udp
-        run: go test ./...
-
-      # 集成测试（integration_test.go）带 !race 约束：v0.0.3 库内存在无锁读写（PLAN.md C2），
-      # -race 下必然报竞态，因此集成测试单独跑一次非 race 模式。v0.1 修复 REL-01/REL-12 后
-      # 应移除该约束并合并到上面的 -race 步骤。Windows 的测试步骤本来就不带 -race，已覆盖。
-      - name: Test udp (integration, no race, ubuntu stable)
-        if: runner.os == 'Linux' && matrix.go == 'stable'
         working-directory: udp
         run: go test -count=1 -timeout 300s ./...
 
@@ -161,10 +154,10 @@ jobs:
           retention-days: 7
 
   # ---------------------------------------------------------------------------
-  # 4) nightly fuzz：只在 schedule 触发；FuzzPacketDecrypt 由迭代 0 测试落地
+  # 4) nightly fuzz：只在 schedule 触发；v0.1 起覆盖 AEAD 解包（FuzzOpenPacketSession）
   # ---------------------------------------------------------------------------
   fuzz-nightly:
-    name: nightly fuzz (FuzzPacketDecrypt)
+    name: nightly fuzz (FuzzOpenPacketSession)
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
     steps:
@@ -179,4 +172,4 @@ jobs:
 
       - name: Run fuzz target
         working-directory: udp
-        run: go test -run '^$' -fuzz=FuzzPacketDecrypt -fuzztime=60s .
+        run: go test -run '^$' -fuzz=FuzzOpenPacketSession -fuzztime=60s .
