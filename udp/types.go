@@ -47,24 +47,27 @@ type Stats struct {
 	PacketErrors    uint64
 	AuthFailures    uint64
 	Replays         uint64
+	RateLimited     uint64 // 被服务端每 IP 限速丢弃的数据报数（SEC-07）
 }
 
 // counters 是实例级原子计数器。
 type counters struct {
-	received uint64
-	sent     uint64
-	dropped  uint64
-	errors   uint64
-	authFail uint64
-	replays  uint64
+	received    uint64
+	sent        uint64
+	dropped     uint64
+	errors      uint64
+	authFail    uint64
+	replays     uint64
+	rateLimited uint64
 }
 
-func (c *counters) addReceived() { atomic.AddUint64(&c.received, 1) }
-func (c *counters) addSent()     { atomic.AddUint64(&c.sent, 1) }
-func (c *counters) addDropped()  { atomic.AddUint64(&c.dropped, 1) }
-func (c *counters) addError()    { atomic.AddUint64(&c.errors, 1) }
-func (c *counters) addAuthFail() { atomic.AddUint64(&c.authFail, 1) }
-func (c *counters) addReplay()   { atomic.AddUint64(&c.replays, 1) }
+func (c *counters) addReceived()    { atomic.AddUint64(&c.received, 1) }
+func (c *counters) addSent()        { atomic.AddUint64(&c.sent, 1) }
+func (c *counters) addDropped()     { atomic.AddUint64(&c.dropped, 1) }
+func (c *counters) addError()       { atomic.AddUint64(&c.errors, 1) }
+func (c *counters) addAuthFail()    { atomic.AddUint64(&c.authFail, 1) }
+func (c *counters) addReplay()      { atomic.AddUint64(&c.replays, 1) }
+func (c *counters) addRateLimited() { atomic.AddUint64(&c.rateLimited, 1) }
 
 func (c *counters) snapshot() Stats {
 	return Stats{
@@ -74,6 +77,7 @@ func (c *counters) snapshot() Stats {
 		PacketErrors:    atomic.LoadUint64(&c.errors),
 		AuthFailures:    atomic.LoadUint64(&c.authFail),
 		Replays:         atomic.LoadUint64(&c.replays),
+		RateLimited:     atomic.LoadUint64(&c.rateLimited),
 	}
 }
 

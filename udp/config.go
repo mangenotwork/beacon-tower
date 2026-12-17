@@ -22,7 +22,9 @@ func autoWorkers() int {
 // 默认参数（PLAN.md C14：全部可通过 Option 覆盖）。
 const (
 	defaultConnectCode = "c"
-	defaultSecret      = "12345678"
+	// 默认凭据只用于本地开发/测试；构造时若未显式配置且未 WithInsecureDefaults(true) 会返回
+	// ErrInsecureDefaults（SEC-02）。长度 >= minSecretLen，保证派生密钥的输入强度。
+	defaultSecret = "insecure-default-secret-change-me"
 
 	defaultMaxDatagram       = 1200
 	defaultQueueDepth        = 1024
@@ -38,6 +40,7 @@ const (
 	defaultReconnectMax      = 10 * time.Second
 	defaultDrainInterval     = 50 * time.Millisecond // 积压补发节奏（独立于心跳）
 	defaultMaxDecompressed   = 1 << 20               // 单条消息解压后上限，防 zip bomb
+	defaultRateLimitIdleTTL  = 5 * time.Minute       // 限速桶空闲回收阈值
 
 	defaultMaxMessage        = 64 << 10 // 单条消息（编码后）上限，超过报 ErrMessageTooLarge
 	defaultReassemblyTimeout = 5 * time.Second
@@ -48,7 +51,7 @@ const (
 
 	minMaxDatagram = 256
 	maxMaxDatagram = 9000
-	minSecretLen   = 8
+	minSecretLen   = 16
 	maxNameLen     = 7
 )
 
@@ -88,6 +91,17 @@ type options struct {
 	maxAssemblies     int           // 每个对端同时进行的重组上限
 	chunkSize         int           // 单个分片的最大明文负载（由 maxDatagram 推导）
 	maxFragments      int           // 单条消息最大分片数（由 maxMessage/chunkSize 推导）
+
+	// 安全（SEC-02/06/07/08）。
+	allowInsecureDefaults bool     // 显式允许默认凭据（仅开发/测试）
+	expectedServerName    string   // 客户端期望的服务端名称（空表示不校验）
+	ipAllowList           []string // 服务端 IP 白名单（精确 IP 或 CIDR；空表示不限制）
+	ipDenyList            []string // 服务端 IP 黑名单（优先于白名单）
+	nameAllowList         []string // 服务端客户端名称白名单（空表示不限制）
+	nameDenyList          []string // 服务端客户端名称黑名单（优先）
+	rateLimitPerSecond    float64  // 服务端每 IP 每秒令牌数（<=0 表示关闭）
+	rateLimitBurst        int      // 服务端每 IP 桶容量
+	rateLimitIdleTTL      time.Duration
 }
 
 func defaultOptions() options {
@@ -118,6 +132,8 @@ func defaultOptions() options {
 		maxMessage:        defaultMaxMessage,
 		reassemblyTimeout: defaultReassemblyTimeout,
 		maxAssemblies:     defaultMaxAssemblies,
+
+		rateLimitIdleTTL: defaultRateLimitIdleTTL,
 	}
 }
 
@@ -150,7 +166,7 @@ func WithConnectCode(code string) Option {
 	}
 }
 
-// WithSecret 设置预共享密钥（至少 8 字节，双端必须一致；内部会经 KDF 派生 AES-256 密钥）。
+// WithSecret 设置预共享密钥（至少 16 字节，双端必须一致；内部会经 KDF 派生 AES-256 密钥）。
 func WithSecret(secret string) Option {
 	return func(o *options) error {
 		if len(secret) < minSecretLen {
@@ -344,7 +360,95 @@ func WithDrainInterval(d time.Duration) Option {
 	}
 }
 
-// WithMaxMessage 设置单条消息（JSON/压缩编码后）的最大字节数，超过返回 ErrMessageTooLarge。
+// WithInsecureDefaults 显式允许使用默认连接码/密钥（仅限开发与测试；生产环境应配置
+// WithConnectCode + WithSecret，否则构造返回 ErrInsecureDefaults）。
+func WithInsecureDefaults(allow bool) Option {
+	return func(o *options) error {
+		o.allowInsecureDefaults = allow
+		return nil
+	}
+}
+
+// WithServerName 设置客户端期望的服务端名称（SEC-06 双向认证）：非空时客户端会校验
+// 握手应答中的服务端名称，不一致则拒绝该应答。
+func WithServerName(name string) Option {
+	return func(o *options) error {
+		if name == "" {
+			return fmt.Errorf("%w: server name 不能为空", ErrInvalidArgument)
+		}
+		if len(name) > maxNameLen {
+			return fmt.Errorf("%w: server name 最长 %d 字节，实际 %d", ErrInvalidName, maxNameLen, len(name))
+		}
+		if strings.ContainsRune(name, '@') {
+			return fmt.Errorf("%w: server name 不能包含 '@'", ErrInvalidName)
+		}
+		o.expectedServerName = name
+		return nil
+	}
+}
+
+// WithIPAllowList 设置服务端 IP 白名单（精确 IP 或 CIDR，v4/v6）；非空时只允许匹配的来源 IP。
+func WithIPAllowList(list []string) Option {
+	return func(o *options) error {
+		o.ipAllowList = append([]string(nil), list...)
+		return nil
+	}
+}
+
+// WithIPDenyList 设置服务端 IP 黑名单（优先于白名单）。
+func WithIPDenyList(list []string) Option {
+	return func(o *options) error {
+		o.ipDenyList = append([]string(nil), list...)
+		return nil
+	}
+}
+
+// WithNameAllowList 设置服务端客户端名称白名单（精确匹配，空表示不限制）。
+func WithNameAllowList(list []string) Option {
+	return func(o *options) error {
+		o.nameAllowList = append([]string(nil), list...)
+		return nil
+	}
+}
+
+// WithNameDenyList 设置服务端客户端名称黑名单（优先于白名单）。
+func WithNameDenyList(list []string) Option {
+	return func(o *options) error {
+		o.nameDenyList = append([]string(nil), list...)
+		return nil
+	}
+}
+
+// WithRateLimit 设置服务端每 IP 限速（令牌桶）。perSecond<=0 表示关闭（默认关闭）。
+func WithRateLimit(perSecond float64, burst int) Option {
+	return func(o *options) error {
+		if perSecond < 0 {
+			return fmt.Errorf("%w: rateLimitPerSecond 不能为负", ErrInvalidArgument)
+		}
+		if perSecond > 0 && burst < 1 {
+			return fmt.Errorf("%w: rateLimitBurst 必须 >= 1", ErrInvalidArgument)
+		}
+		o.rateLimitPerSecond = perSecond
+		o.rateLimitBurst = burst
+		return nil
+	}
+}
+
+// WithRateLimitIdleTTL 设置限速桶空闲回收时长。
+func WithRateLimitIdleTTL(d time.Duration) Option {
+	return func(o *options) error {
+		if d <= 0 {
+			return fmt.Errorf("%w: rateLimitIdleTTL 必须 > 0", ErrInvalidArgument)
+		}
+		o.rateLimitIdleTTL = d
+		return nil
+	}
+}
+
+func (o *options) usingInsecureDefaults() bool {
+	return o.connectCode == defaultConnectCode || o.secret == defaultSecret
+}
+
 // 消息会被自动分片，每片仍受 maxDatagram 约束。
 func WithMaxMessage(n int) Option {
 	return func(o *options) error {
@@ -434,6 +538,12 @@ func applyOptions(opts []Option, o *options, isServer bool) error {
 	}
 	if o.reassemblyTimeout <= 0 || o.maxAssemblies < 1 {
 		return fmt.Errorf("%w: reassembly 参数非法", ErrInvalidArgument)
+	}
+	if len(o.secret) < minSecretLen {
+		return fmt.Errorf("%w: secret 至少 %d 字节", ErrInvalidSecret, minSecretLen)
+	}
+	if o.rateLimitPerSecond > 0 && o.rateLimitBurst < 1 {
+		return fmt.Errorf("%w: rateLimitBurst 必须 >= 1", ErrInvalidArgument)
 	}
 	if o.logger == nil {
 		o.logger = defaultLogger()

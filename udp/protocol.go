@@ -135,6 +135,13 @@ type replyPayload struct {
 	Data        []byte `json:"data,omitempty"`
 }
 
+type connectRequestPayload struct {
+	Code        string `json:"code"`
+	ClientNonce []byte `json:"client_nonce"` // challenge-response：服务端必须在应答中回显（SEC-03/06）
+}
+
 type connectReplyPayload struct {
+	ClientNonce []byte `json:"client_nonce"`
 	SessionSalt []byte `json:"session_salt"`
+	ServerName  string `json:"server_name,omitempty"`
 }

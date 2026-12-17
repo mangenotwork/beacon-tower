@@ -410,7 +410,7 @@
 | 测试 | 9 个测试文件重写 + `internal/testproxy`；集成覆盖多客户端隔离/确定性丢包/ACK 丢失去重/Notice 重试/服务端重启/停机积压恢复；fuzz 覆盖 AEAD 解包 |
 | 文档/CI | README 按新 API 重写；`docs/bench-baseline.md` 记录新基线与 C1–C15 验证；CI 的 fuzz target 更新为 `FuzzOpenPacketSession`，集成测试可在 `-race` 下运行 |
 
-**验证结果**：`go vet ./...` 通过；`go test ./... -count=3` 全绿（约 6s）；覆盖率 udp 72.6% / testproxy 88.5%。关键指标对比 v0.0.3：端到端 Put **2,419 → 32,855 put/s**；丢包补发 **4.79s → ≈100ms**；ACK 丢失业务重复执行 **2 次 → 1 次**；ID 突发唯一性 **11/10万 → 20万/20万**。详见 [docs/bench-baseline.md](./docs/bench-baseline.md)。
+**验证结果**：`go vet ./...` 通过；`go test ./... -count=3` 全绿（约 8s）；覆盖率 udp 75.0% / testproxy 88.5%。关键指标对比 v0.0.3：端到端 Put **2,419 → 33,147 put/s**；丢包补发 **4.79s → ≈100ms**；ACK 丢失业务重复执行 **2 次 → 1 次**；ID 突发唯一性 **11/10万 → 20万/20万**。详见 [docs/bench-baseline.md](./docs/bench-baseline.md)。
 
 ### 12.1 需求完成状态（v0.1 范围）
 
@@ -424,7 +424,7 @@
 1. **线格式不兼容 v0.0.3**：AEAD + counter + AAD，双端必须同时升级；旧客户端连新服务端会被认证拒绝。
 2. **API 变更**：`SetServersConf`/`SetClientConf` → 函数式 Option；`Run` 不再接管信号且返回 error，新增 `Start/Wait/Stop`；`Client.Put` 返回 error；`Get` 超时参数改为 `time.Duration`；`Notice` 返回 `(NoticeResult, error)`；`SetNoticeRetry` 移除；`OnLineTable` 键改为 `name@addr`；导出的内部实现与包级全局 map（`PacketEncoder`/`DesECB*`/`Sign*`/`GetDataMap`/`NoticeDataMap`/`LogClose`/`BacklogLoad`）移除。
 3. **积压持久化默认关闭**：需 `WithBacklogDir(dir)` 显式开启；只读写配置目录/文件，不再扫描当前目录 `*.udb`。
-4. **默认凭据保留但明确警告**：`connectCode=c` / `secret=12345678` 仅用于开发，日志只提示「默认凭据不安全」，不打印取值。
+4. **默认凭据不再静默可用**：`connectCode=c` / 内置默认 secret 在构造时返回 `ErrInsecureDefaults`；开发/测试需显式 `WithInsecureDefaults(true)`，生产必须配置 `WithConnectCode + WithSecret`（secret ≥16 字节）；日志只提示「默认凭据不安全」，不打印取值。
 
 ## 13. REL-01 ~ REL-13 补充执行记录（2026-12-17）
 
@@ -446,9 +446,29 @@
 | REL-12 心跳与状态机 | 完成 | 立即握手、3 次心跳丢失重连、未连接 Get 快速失败、心跳/重连退避可配 |
 | REL-13 积压引擎重写 | 完成 | 实例级积压、长度+CRC32+JSON、原子 compact、只读自身文件、限速批量补发；跨重启恢复用例 |
 
-**验证**：`go vet` 通过；`go test ./... -count=3` 全绿（约 5.6s）；覆盖率 udp 72.6% / testproxy 88.5%；benchmark 单客户端 Put **32,855 put/s**（0 lost）。详见 [docs/bench-baseline.md](./docs/bench-baseline.md) §6。
+**验证**：`go vet` 通过；`go test ./... -count=3` 全绿（约 8s）；覆盖率 udp 75.0% / testproxy 88.5%；benchmark 单客户端 Put **33,147 put/s**（0 lost）。详见 [docs/bench-baseline.md](./docs/bench-baseline.md) §6。
 
 **破坏性变更（相对上一轮未发布的 15B 头方案）**：包头 15B→30B（新增 magic/version/payloadLen/fragIndex/fragTotal/msgID），msgID 从负载移到包头，负载结构去掉 ID 字段；任何旧构建与新实现不互通，双端必须同时升级。
+
+## 14. SEC-01 ~ SEC-09 执行记录（2026-12-17）
+
+**结论**：§4.2 安全条目全部落地。其中 SEC-01/04/05 复核确认已满足并补测试；SEC-02/03/06/07/08/09 为本轮新增能力。
+
+| 需求 | 状态 | 实现与验证 |
+| --- | --- | --- |
+| SEC-01 随机源 | 完成 | `crypto/rand` 生成盐/nonce/会话盐/ID 节点；无 `math/rand`；`TestSEC01RandomSourcesDistinct`、wire 盐随机性用例 |
+| SEC-02 传输加密/密钥强度 | 完成 | AES-256-GCM（已完成）；secret 最短 **16 字节**（原 8 字节移除）；KDF=SHA-256→HMAC；默认凭据不再「告警可用」而是构造返回 `ErrInsecureDefaults`，开发/测试需 `WithInsecureDefaults(true)`（`TestSEC02InsecureDefaultsRejected`） |
+| SEC-03 凭据不明文 | 完成（增强） | 连接码/凭据只在 AEAD 负载内（`TestSEC03CredentialsEncryptedOnWire`）；握手改为 challenge-response：客户端 16B ClientNonce 在 AEAD 内，服务端回显 |
+| SEC-04 防重放 | 完成 | 每包 counter + 64 位滑动窗口（wire_test）；分片/重传均使用独立 counter |
+| SEC-05 凭据不进日志 | 完成 | 启动仅提示「默认凭据不安全」；`TestSEC05LogsDoNotLeakCredentials` 断言日志不含 secret/connectCode |
+| SEC-06 双向认证 | 完成 | 客户端校验服务端回显 nonce（防伪造/重放），并可选校验服务端名称（`WithServerName`）；`TestSEC06ServerIdentityChecks` 覆盖错误 nonce/错误名称/合法应答/已连接后重放忽略 |
+| SEC-07 抗滥用 | 完成 | 服务端每 IP 令牌桶限速（`WithRateLimit(perSecond, burst)` 默认关闭、`WithRateLimitIdleTTL` 默认 5m、空闲回收 + key 上限 4096）；`Stats.RateLimited`；握手应答防放大（>4× 请求丢弃）；`TestSEC07RateLimit` |
+| SEC-08 准入名单 | 完成 | IP 精确/CIDR v4/v6 黑白名单 + 客户端名称黑白名单（deny 优先、allow 空不限、非法条目构造报错）；`TestSEC08ACL` 六个子场景 |
+| SEC-09 密钥轮换/清理 | 完成 | `Servers.RotateSecret(secret, grace)`（旧密钥宽限期内仍可握手、已有会话不受影响）、`Servers.RotateConnectCode`、`Client.RotateSecret`（强制重新握手）；无 `signMap` 全局，会话按 onlineTimeout 清理、限速桶按 IdleTTL 清理；`TestSEC09SecretRotation` |
+
+**验证**：`go vet` 通过；`go test ./... -count=3` 全绿（约 22.9s，含 ACL 负向用例）；覆盖率 udp **75.0%** / testproxy 88.5%；benchmark 端到端 Put **33,147 put/s（0 lost）**。详见 [docs/bench-baseline.md](./docs/bench-baseline.md) §9。
+
+**破坏性变更**：secret 最短长度 8→16；默认凭据构造即失败（需显式配置或 `WithInsecureDefaults(true)`）；新增安全相关 Option/API（`WithServerName`/`WithIPAllowList`/`WithIPDenyList`/`WithNameAllowList`/`WithNameDenyList`/`WithRateLimit`/`WithRateLimitIdleTTL`/`WithInsecureDefaults`、`RotateSecret`/`RotateConnectCode`）与 `Stats.RateLimited`、`ErrInsecureDefaults`；握手请求/应答负载新增 nonce/服务端名称字段（线格式仍为 v2，旧实现不受影响的原因是 v2 未对外发布）。
 
 ## 附录 A：旧 TODOLIST 与新需求映射
 

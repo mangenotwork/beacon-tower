@@ -2,6 +2,7 @@ package udp
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net"
@@ -45,6 +46,13 @@ type Client struct {
 	lastHeartbeat time.Time
 	lastSent      map[int64]time.Time
 	pendingLoad   bool // 重连后需要把磁盘上未确认的积压重新载入内存补发
+
+	// 安全（SEC-02/06/09）。
+	secretMu           sync.RWMutex
+	secret             string
+	expectedServerName string
+	pendingNonce       []byte
+	pendingSecret      string
 
 	lastReply int64 // UnixNano，原子
 
@@ -101,6 +109,9 @@ func NewClient(host string, opts ...Option) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cfg.usingInsecureDefaults() && !cfg.allowInsecureDefaults {
+		return nil, ErrInsecureDefaults
+	}
 	logger := cfg.logger
 	if logger == nil {
 		logger = defaultLogger()
@@ -139,12 +150,15 @@ func NewClient(host string, opts ...Option) (*Client, error) {
 		seen:          newDedupSet(dedupWindowSize),
 		gets:          make(map[uint64]*clientGetPending),
 		stopCh:        make(chan struct{}),
+
+		secret:             cfg.secret,
+		expectedServerName: cfg.expectedServerName,
 	}
 	c.jobCh = make(chan *clientJob, cfg.queueDepth)
 	c.bufPool.New = func() interface{} { return make([]byte, cfg.maxDatagram) }
 
-	if cfg.connectCode == defaultConnectCode && cfg.secret == defaultSecret {
-		logger.Warnf("使用默认连接码/密钥（不安全），生产环境请通过 WithConnectCode / WithSecret 配置；日志不会打印凭据")
+	if cfg.usingInsecureDefaults() {
+		logger.Warnf("使用默认连接码/密钥（已显式允许，不安全），生产环境请通过 WithConnectCode / WithSecret 配置；日志不会打印凭据")
 	}
 	logger.Infof("客户端已创建（name=%q, host=%s, workers=%d, heartbeat=%v, maxMessage=%d）",
 		cfg.name, host, cfg.workers, cfg.heartbeat, cfg.maxMessage)
@@ -346,7 +360,13 @@ func (c *Client) handleJob(job *clientJob) {
 			c.ctr.addError()
 			return
 		}
-		bootKey := bootstrapKeyFromSecret(c.cfg.secret)
+		c.secretMu.RLock()
+		secret := c.pendingSecret
+		c.secretMu.RUnlock()
+		if secret == "" {
+			secret = c.currentSecret()
+		}
+		bootKey := bootstrapKeyFromSecret(secret)
 		pkt, err := openPacket(bootKey, true, job.buf[:job.n], job.n)
 		if err != nil {
 			c.ctr.addAuthFail()
@@ -356,7 +376,7 @@ func (c *Client) handleJob(job *clientJob) {
 			c.ctr.addError()
 			return
 		}
-		c.handleConnectReply(pkt.Data)
+		c.handleConnectReply(secret, pkt.Data)
 		return
 	}
 
@@ -416,17 +436,34 @@ func (c *Client) handleJob(job *clientJob) {
 	}
 }
 
-func (c *Client) handleConnectReply(data []byte) {
+func (c *Client) handleConnectReply(attemptSecret string, data []byte) {
 	// 已连接后忽略重复/重放的连接应答，避免旧应答把会话密钥回退。
 	if atomic.LoadInt32(&c.state) == clientStateConnected {
 		return
 	}
+	c.secretMu.RLock()
+	pendingNonce := append([]byte(nil), c.pendingNonce...)
+	expectedServer := c.expectedServerName
+	c.secretMu.RUnlock()
+
 	var rep connectReplyPayload
 	if err := decodePayload(data, c.cfg.compression, &rep); err != nil {
 		c.ctr.addError()
 		return
 	}
-	key, err := sessionKeyFromSecret(c.cfg.secret, rep.SessionSalt)
+	// SEC-03/06：校验服务端回显的 challenge nonce（防重放/伪造服务端）。
+	if len(pendingNonce) == 0 || subtle.ConstantTimeCompare(rep.ClientNonce, pendingNonce) != 1 {
+		c.ctr.addAuthFail()
+		c.log.Warnf("握手应答 nonce 校验失败（可能的伪造/重放服务端），已拒绝")
+		return
+	}
+	// SEC-06：可选的服务端身份校验。
+	if expectedServer != "" && rep.ServerName != expectedServer {
+		c.ctr.addAuthFail()
+		c.log.Warnf("握手应答的服务端名称不符: got=%q want=%q", rep.ServerName, expectedServer)
+		return
+	}
+	key, err := sessionKeyFromSecret(attemptSecret, rep.SessionSalt)
 	if err != nil {
 		c.ctr.addError()
 		c.log.Errorf("派生会话密钥失败: %v", err)
@@ -445,6 +482,11 @@ func (c *Client) handleConnectReply(data []byte) {
 	atomic.StoreInt32(&c.state, clientStateConnected)
 	atomic.StoreInt64(&c.lastReply, time.Now().UnixNano())
 	c.mu.Unlock()
+
+	c.secretMu.Lock()
+	c.pendingNonce = nil
+	c.pendingSecret = ""
+	c.secretMu.Unlock()
 
 	if !already {
 		c.log.Infof("与服务端握手成功（%s）", c.host)
@@ -678,8 +720,29 @@ func (c *Client) livenessTick(now time.Time) {
 }
 
 func (c *Client) sendConnect() {
-	wire, err := sealBootstrapMessage(bootstrapKeyFromSecret(c.cfg.secret), commandConnect,
-		c.cfg.name, []byte(c.cfg.connectCode), c.cfg.maxDatagram)
+	secret := c.currentSecret()
+	nonce, err := randomBytes(16)
+	if err != nil {
+		c.ctr.addError()
+		c.log.Errorf("生成握手 nonce 失败: %v", err)
+		return
+	}
+	req := connectRequestPayload{Code: c.cfg.connectCode, ClientNonce: nonce}
+	payload, err := encodePayload(req, c.cfg.compression)
+	if err != nil {
+		c.ctr.addError()
+		c.log.Errorf("编码连接包失败: %v", err)
+		return
+	}
+
+	// 记录本次握手使用的 secret/nonce：应答解密与校验都以本次尝试为准（支持并发轮换）。
+	c.secretMu.Lock()
+	c.pendingNonce = nonce
+	c.pendingSecret = secret
+	c.secretMu.Unlock()
+
+	wire, err := sealBootstrapMessage(bootstrapKeyFromSecret(secret), commandConnect,
+		c.cfg.name, payload, c.cfg.maxDatagram)
 	if err != nil {
 		c.ctr.addError()
 		c.log.Errorf("封连接包失败: %v", err)
@@ -706,6 +769,29 @@ func (c *Client) sendConnect() {
 		return
 	}
 	c.ctr.addSent()
+}
+
+// currentSecret 返回当前使用的 PSK（SEC-02/09）。
+func (c *Client) currentSecret() string {
+	c.secretMu.RLock()
+	defer c.secretMu.RUnlock()
+	return c.secret
+}
+
+// RotateSecret 轮换客户端 PSK（SEC-09）：立即用新密钥重新握手；服务端需在宽限期内仍接受旧密钥。
+// 已发送但未确认的数据保留在积压中，重连后按新会话补发。
+func (c *Client) RotateSecret(secret string) error {
+	if len(secret) < minSecretLen {
+		return fmt.Errorf("%w: secret 至少 %d 字节", ErrInvalidSecret, minSecretLen)
+	}
+	c.secretMu.Lock()
+	c.secret = secret
+	c.pendingNonce = nil
+	c.pendingSecret = ""
+	c.secretMu.Unlock()
+	c.log.Infof("客户端密钥已轮换，将重新握手（不会打印密钥内容）")
+	c.markDisconnected("密钥轮换")
+	return nil
 }
 
 func (c *Client) sendHeartbeat() {

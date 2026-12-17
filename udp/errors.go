@@ -9,7 +9,7 @@ var (
 	ErrInvalidArgument = errors.New("beacon-tower: invalid argument")
 	// ErrInvalidName 名称非法（空、超过 7 字节或包含 '@'）。
 	ErrInvalidName = errors.New("beacon-tower: invalid name")
-	// ErrInvalidSecret 密钥非法（至少 8 字节）。
+	// ErrInvalidSecret 密钥非法（至少 16 字节，SEC-02）。
 	ErrInvalidSecret = errors.New("beacon-tower: invalid secret")
 	// ErrInvalidConnectCode 连接码为空。
 	ErrInvalidConnectCode = errors.New("beacon-tower: invalid connect code")
@@ -49,4 +49,8 @@ var (
 	ErrMessageTooLarge = errors.New("beacon-tower: message too large")
 	// ErrVersionMismatch 线格式版本不匹配（对端使用了不同的协议版本）。
 	ErrVersionMismatch = errors.New("beacon-tower: wire version mismatch")
+	// ErrInsecureDefaults 使用默认连接码/密钥且未显式允许（SEC-02：不安全默认必须失败）。
+	ErrInsecureDefaults = errors.New("beacon-tower: insecure default credentials; set WithConnectCode and WithSecret explicitly (development only: WithInsecureDefaults(true))")
+	// ErrRateLimited 预留：服务端内部限速丢弃不对外返回，仅用于统计/测试断言。
+	ErrRateLimited = errors.New("beacon-tower: rate limited")
 )

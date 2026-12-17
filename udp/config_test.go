@@ -33,6 +33,11 @@ func TestOptionValidation(t *testing.T) {
 		{"重组超时非正", []Option{WithReassemblyTimeout(0)}},
 		{"重组上限为零", []Option{WithMaxAssemblies(0)}},
 		{"重组上限越界", []Option{WithMaxAssemblies(65)}},
+		{"限速桶为零", []Option{WithRateLimit(1, 0)}},
+		{"限速为负", []Option{WithRateLimit(-1, 1)}},
+		{"限速回收时长为零", []Option{WithRateLimitIdleTTL(0)}},
+		{"服务端名为空", []Option{WithServerName("")}},
+		{"服务端名超长", []Option{WithServerName(strings.Repeat("x", 8))}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -49,13 +54,13 @@ func TestOptionValidation(t *testing.T) {
 		t.Fatal("非法 host 应返回错误")
 	}
 	// 合法的最小配置不应报错。
-	if _, err := NewClient("127.0.0.1:9", WithLogger(NopLogger())); err != nil {
+	if _, err := NewClient("127.0.0.1:9", WithLogger(NopLogger()), WithInsecureDefaults(true)); err != nil {
 		t.Fatalf("合法配置返回错误: %v", err)
 	}
 }
 
 func TestHandlerRegistrationErrors(t *testing.T) {
-	s, err := NewServers("127.0.0.1", 0, WithLogger(NopLogger()))
+	s, err := NewServers("127.0.0.1", 0, WithLogger(NopLogger()), WithInsecureDefaults(true))
 	if err != nil {
 		t.Fatalf("NewServers: %v", err)
 	}
@@ -83,7 +88,7 @@ func TestHandlerRegistrationErrors(t *testing.T) {
 		t.Fatalf("重复注册 get 应返回 ErrHandlerExists，实际 %v", err)
 	}
 
-	c, err := NewClient("127.0.0.1:9", WithLogger(NopLogger()))
+	c, err := NewClient("127.0.0.1:9", WithLogger(NopLogger()), WithInsecureDefaults(true))
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
@@ -106,7 +111,7 @@ func TestHandlerRegistrationErrors(t *testing.T) {
 
 // TestPutTooLargeFailsFast：超长消息必须在 Put 时立刻返回错误，不能静默发送（C12）。
 func TestPutTooLargeFailsFast(t *testing.T) {
-	c, err := NewClient("127.0.0.1:9", WithLogger(NopLogger()))
+	c, err := NewClient("127.0.0.1:9", WithLogger(NopLogger()), WithInsecureDefaults(true))
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
@@ -127,12 +132,12 @@ func TestPutTooLargeFailsFast(t *testing.T) {
 
 // TestClientBacklogIsolatedPerInstance：积压是实例级的，两个 client 不共享状态（C6）。
 func TestClientBacklogIsolatedPerInstance(t *testing.T) {
-	c1, err := NewClient("127.0.0.1:9", WithLogger(NopLogger()))
+	c1, err := NewClient("127.0.0.1:9", WithLogger(NopLogger()), WithInsecureDefaults(true))
 	if err != nil {
 		t.Fatalf("NewClient c1: %v", err)
 	}
 	defer func() { _ = c1.Stop() }()
-	c2, err := NewClient("127.0.0.1:9", WithLogger(NopLogger()))
+	c2, err := NewClient("127.0.0.1:9", WithLogger(NopLogger()), WithInsecureDefaults(true))
 	if err != nil {
 		t.Fatalf("NewClient c2: %v", err)
 	}
@@ -159,7 +164,7 @@ func TestClientBacklogIsolatedPerInstance(t *testing.T) {
 }
 
 func TestServerLifecycle(t *testing.T) {
-	s, err := NewServers("127.0.0.1", 0, WithLogger(NopLogger()))
+	s, err := NewServers("127.0.0.1", 0, WithLogger(NopLogger()), WithInsecureDefaults(true))
 	if err != nil {
 		t.Fatalf("NewServers: %v", err)
 	}
@@ -181,7 +186,7 @@ func TestServerLifecycle(t *testing.T) {
 	}
 
 	// 未 Start 直接 Stop 也必须安全。
-	s2, err := NewServers("127.0.0.1", 0, WithLogger(NopLogger()))
+	s2, err := NewServers("127.0.0.1", 0, WithLogger(NopLogger()), WithInsecureDefaults(true))
 	if err != nil {
 		t.Fatalf("NewServers s2: %v", err)
 	}
@@ -194,7 +199,7 @@ func TestServerLifecycle(t *testing.T) {
 }
 
 func TestClientLifecycle(t *testing.T) {
-	c, err := NewClient("127.0.0.1:59777", WithLogger(NopLogger()))
+	c, err := NewClient("127.0.0.1:59777", WithLogger(NopLogger()), WithInsecureDefaults(true))
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
@@ -220,7 +225,7 @@ func TestClientLifecycle(t *testing.T) {
 }
 
 func TestNotConnectedGetFailsFast(t *testing.T) {
-	c, err := NewClient("127.0.0.1:59778", WithLogger(NopLogger()))
+	c, err := NewClient("127.0.0.1:59778", WithLogger(NopLogger()), WithInsecureDefaults(true))
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}

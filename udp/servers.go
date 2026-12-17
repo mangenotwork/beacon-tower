@@ -48,6 +48,17 @@ type Servers struct {
 	dedupMu sync.Mutex
 	dedups  map[string]*dedupSet
 
+	// 安全（SEC-02/06/07/08/09）：凭据可轮换；ACL/限速在构造时解析。
+	secretMu        sync.RWMutex
+	secretCur       string
+	secretPrev      string
+	secretPrevUntil time.Time
+	connectCodeCur  string
+	acl             *aclRules
+	nameAllow       map[string]struct{}
+	nameDeny        map[string]struct{}
+	limiter         *rateLimiter
+
 	lifeMu   sync.Mutex
 	started  bool
 	stopOnce sync.Once
@@ -166,6 +177,9 @@ func NewServers(addr string, port int, opts ...Option) (*Servers, error) {
 	if err := applyOptions(opts, &cfg, true); err != nil {
 		return nil, err
 	}
+	if cfg.usingInsecureDefaults() && !cfg.allowInsecureDefaults {
+		return nil, ErrInsecureDefaults
+	}
 	ids, err := newIDGenerator(cfg.idNode)
 	if err != nil {
 		return nil, err
@@ -173,6 +187,29 @@ func NewServers(addr string, port int, opts ...Option) (*Servers, error) {
 	logger := cfg.logger
 	if logger == nil {
 		logger = defaultLogger()
+	}
+	acl, err := newACLRules(cfg.ipAllowList, cfg.ipDenyList)
+	if err != nil {
+		return nil, err
+	}
+	var limiter *rateLimiter
+	if cfg.rateLimitPerSecond > 0 {
+		limiter, err = newRateLimiter(rateLimiterConfig{
+			PerSecond: cfg.rateLimitPerSecond,
+			Burst:     cfg.rateLimitBurst,
+			IdleTTL:   cfg.rateLimitIdleTTL,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	nameAllow := make(map[string]struct{}, len(cfg.nameAllowList))
+	for _, n := range cfg.nameAllowList {
+		nameAllow[n] = struct{}{}
+	}
+	nameDeny := make(map[string]struct{}, len(cfg.nameDenyList))
+	for _, n := range cfg.nameDenyList {
+		nameDeny[n] = struct{}{}
 	}
 
 	s := &Servers{
@@ -189,6 +226,13 @@ func NewServers(addr string, port int, opts ...Option) (*Servers, error) {
 		notices:    make(map[uint64]*noticePendingState),
 		dedups:     make(map[string]*dedupSet),
 		stopCh:     make(chan struct{}),
+
+		secretCur:      cfg.secret,
+		connectCodeCur: cfg.connectCode,
+		acl:            acl,
+		nameAllow:      nameAllow,
+		nameDeny:       nameDeny,
+		limiter:        limiter,
 	}
 	s.jobCh = make(chan *serverJob, cfg.queueDepth)
 	s.bufPool.New = func() interface{} { return make([]byte, cfg.maxDatagram) }
@@ -199,11 +243,12 @@ func NewServers(addr string, port int, opts ...Option) (*Servers, error) {
 		return nil, fmt.Errorf("beacon-tower: 监听 %s:%d 失败: %w", addr, port, err)
 	}
 
-	if cfg.connectCode == defaultConnectCode && cfg.secret == defaultSecret {
-		logger.Warnf("使用默认连接码/密钥（不安全），生产环境请通过 WithConnectCode / WithSecret 配置；日志不会打印凭据")
+	if cfg.usingInsecureDefaults() {
+		logger.Warnf("使用默认连接码/密钥（已显式允许，不安全），生产环境请通过 WithConnectCode / WithSecret 配置；日志不会打印凭据")
 	}
-	logger.Infof("服务端已监听 %s（name=%q, workers=%d, maxDatagram=%d, maxMessage=%d, chunk=%d）",
-		s.conn.LocalAddr().String(), cfg.name, cfg.workers, cfg.maxDatagram, cfg.maxMessage, cfg.chunkSize)
+	logger.Infof("服务端已监听 %s（name=%q, workers=%d, maxDatagram=%d, maxMessage=%d, chunk=%d, acl=%v, rateLimit=%.1f/s）",
+		s.conn.LocalAddr().String(), cfg.name, cfg.workers, cfg.maxDatagram, cfg.maxMessage, cfg.chunkSize,
+		cfg.ipAllowList != nil || cfg.ipDenyList != nil, cfg.rateLimitPerSecond)
 	return s, nil
 }
 
@@ -387,6 +432,9 @@ func (s *Servers) scanLoop() {
 }
 
 func (s *Servers) expireSessions(now time.Time) {
+	if s.limiter != nil {
+		s.limiter.prune(now)
+	}
 	cutoff := now.Add(-s.cfg.onlineTimeout)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -426,6 +474,16 @@ func (s *Servers) assemblyConfig() assemblyConfig {
 
 // handleJob 解码并分发一个数据报。所有共享状态访问都在锁/原子操作内。
 func (s *Servers) handleJob(job *serverJob) {
+	// SEC-07：每 IP 限速（默认关闭）+ SEC-08：IP 黑白名单（在解密前即可拒绝）。
+	if s.limiter != nil && !s.limiter.allow(job.addr.IP.String(), time.Now()) {
+		s.ctr.addRateLimited()
+		return
+	}
+	if s.acl != nil && !s.acl.allowIP(job.addr.IP) {
+		s.ctr.addAuthFail()
+		return
+	}
+
 	cmd, bootstrap, err := peekWireHeader(job.buf, job.n)
 	if err != nil {
 		s.ctr.addError()
@@ -501,24 +559,48 @@ func (s *Servers) handleJob(job *serverJob) {
 }
 
 func (s *Servers) handleConnect(job *serverJob, cmd commandCode) {
-	bootKey := bootstrapKeyFromSecret(s.cfg.secret)
-	pkt, err := openPacket(bootKey, true, job.buf[:job.n], job.n)
-	if err != nil {
+	now := time.Now()
+
+	// SEC-02/09：先尝试当前密钥，再尝试宽限期内的旧密钥；用能成功解密的 PSK 派生会话密钥。
+	var (
+		pkt     wirePacket
+		bootKey wireKey
+		secret  string
+		matched bool
+	)
+	for _, candidate := range s.secretCandidates(now) {
+		k := bootstrapKeyFromSecret(candidate)
+		p, err := openPacket(k, true, job.buf[:job.n], job.n)
+		if err != nil {
+			continue
+		}
+		pkt, bootKey, secret, matched = p, k, candidate, true
+		break
+	}
+	if !matched || pkt.Command != cmd {
 		s.ctr.addAuthFail()
 		return
 	}
-	if pkt.Command != cmd {
+
+	// SEC-03/06：连接码与客户端 nonce 都在 AEAD 内；服务端回显 nonce 供客户端校验。
+	var req connectRequestPayload
+	if err := decodePayload(pkt.Data, s.cfg.compression, &req); err != nil {
 		s.ctr.addError()
-		return
-	}
-	code := string(pkt.Data)
-	if subtle.ConstantTimeCompare([]byte(code), []byte(s.cfg.connectCode)) != 1 {
-		s.ctr.addAuthFail()
 		return
 	}
 	name := pkt.Name
-	if name == "" {
+	if name == "" || len(req.ClientNonce) < 8 || len(req.ClientNonce) > 64 {
 		s.ctr.addError()
+		return
+	}
+	code := s.currentConnectCode()
+	if subtle.ConstantTimeCompare([]byte(req.Code), []byte(code)) != 1 {
+		s.ctr.addAuthFail()
+		return
+	}
+	if !s.nameAllowed(name) {
+		s.ctr.addAuthFail()
+		s.log.Debugf("客户端名称被准入名单拒绝: name=%q addr=%s", name, job.addr)
 		return
 	}
 
@@ -528,7 +610,7 @@ func (s *Servers) handleConnect(job *serverJob, cmd commandCode) {
 		s.log.Errorf("生成会话盐失败: %v", err)
 		return
 	}
-	key, err := sessionKeyFromSecret(s.cfg.secret, serverSalt)
+	key, err := sessionKeyFromSecret(secret, serverSalt)
 	if err != nil {
 		s.ctr.addError()
 		s.log.Errorf("派生会话密钥失败: %v", err)
@@ -550,7 +632,11 @@ func (s *Servers) handleConnect(job *serverJob, cmd commandCode) {
 
 	s.log.Debugf("客户端握手成功: name=%q addr=%s", name, ss.addr)
 
-	payload, err := encodePayload(connectReplyPayload{SessionSalt: serverSalt}, s.cfg.compression)
+	payload, err := encodePayload(connectReplyPayload{
+		ClientNonce: req.ClientNonce,
+		SessionSalt: serverSalt,
+		ServerName:  s.cfg.name,
+	}, s.cfg.compression)
 	if err != nil {
 		s.ctr.addError()
 		s.log.Errorf("编码连接应答失败: %v", err)
@@ -562,12 +648,82 @@ func (s *Servers) handleConnect(job *serverJob, cmd commandCode) {
 		s.log.Errorf("封连接应答失败: %v", err)
 		return
 	}
+	// SEC-07 防放大：握手应答不应显著大于握手请求（正常比例约 1~2 倍）。
+	if len(wire) > 4*job.n {
+		s.ctr.addError()
+		s.log.Debugf("丢弃异常放大的握手应答: reply=%d request=%d", len(wire), job.n)
+		return
+	}
 	if _, err := s.conn.WriteToUDP(wire, job.addr); err != nil {
 		s.ctr.addError()
 		s.log.Errorf("发送连接应答失败: %v", err)
 		return
 	}
 	s.ctr.addSent()
+}
+
+// secretCandidates 返回可接受的 PSK 候选（当前密钥，以及宽限期内的旧密钥）。
+func (s *Servers) secretCandidates(now time.Time) []string {
+	s.secretMu.RLock()
+	defer s.secretMu.RUnlock()
+	out := []string{s.secretCur}
+	if s.secretPrev != "" && !now.After(s.secretPrevUntil) {
+		out = append(out, s.secretPrev)
+	}
+	return out
+}
+
+func (s *Servers) currentConnectCode() string {
+	s.secretMu.RLock()
+	defer s.secretMu.RUnlock()
+	return s.connectCodeCur
+}
+
+func (s *Servers) nameAllowed(name string) bool {
+	if _, denied := s.nameDeny[name]; denied {
+		return false
+	}
+	if len(s.nameAllow) > 0 {
+		if _, ok := s.nameAllow[name]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// RotateSecret 轮换服务端预共享密钥（SEC-09）：新握手使用新密钥；旧密钥在 grace 内仍可握手
+// （用于客户端分批升级），grace<=0 表示立即停用旧密钥。已建立的会话不受影响，按 onlineTimeout 自然过期。
+func (s *Servers) RotateSecret(secret string, grace time.Duration) error {
+	if len(secret) < minSecretLen {
+		return fmt.Errorf("%w: secret 至少 %d 字节", ErrInvalidSecret, minSecretLen)
+	}
+	if grace < 0 {
+		grace = 0
+	}
+	s.secretMu.Lock()
+	old := s.secretCur
+	s.secretPrev = old
+	if grace > 0 {
+		s.secretPrevUntil = time.Now().Add(grace)
+	} else {
+		s.secretPrevUntil = time.Time{}
+	}
+	s.secretCur = secret
+	s.secretMu.Unlock()
+	s.log.Infof("服务端密钥已轮换（旧密钥保留 %v；不会打印密钥内容）", grace)
+	return nil
+}
+
+// RotateConnectCode 轮换连接码（SEC-09）：新握手使用新连接码，已建立会话不受影响。
+func (s *Servers) RotateConnectCode(code string) error {
+	if code == "" {
+		return ErrInvalidConnectCode
+	}
+	s.secretMu.Lock()
+	s.connectCodeCur = code
+	s.secretMu.Unlock()
+	s.log.Infof("服务端连接码已轮换（不会打印连接码内容）")
+	return nil
 }
 
 func (s *Servers) dedupHas(name string, id int64) bool {

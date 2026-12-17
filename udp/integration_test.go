@@ -367,7 +367,7 @@ func TestIntegrationServerRestartReconnect(t *testing.T) {
 	}
 
 	host := fmt.Sprintf("127.0.0.1:%d", port)
-	s2, err := NewServers("127.0.0.1", port, append(shortServerOpts(), WithLogger(NopLogger()))...)
+	s2, err := NewServers("127.0.0.1", port, append(shortServerOpts(), WithLogger(NopLogger()), WithInsecureDefaults(true))...)
 	if err != nil {
 		t.Fatalf("重启服务端监听同端口失败: %v", err)
 	}
@@ -406,7 +406,7 @@ func TestIntegrationBacklogPersistence(t *testing.T) {
 	host := fmt.Sprintf("127.0.0.1:%d", port)
 	clientOpts := append(shortClientOpts(WithName("persist")), WithBacklogDir(dir))
 
-	c1, err := NewClient(host, append(clientOpts, WithLogger(NopLogger()))...)
+	c1, err := NewClient(host, append(clientOpts, WithLogger(NopLogger()), WithInsecureDefaults(true))...)
 	if err != nil {
 		t.Fatalf("NewClient c1: %v", err)
 	}
@@ -444,7 +444,7 @@ func TestIntegrationBacklogPersistence(t *testing.T) {
 	}
 
 	var delivered int64
-	s2, err := NewServers("127.0.0.1", port, append(shortServerOpts(), WithLogger(NopLogger()))...)
+	s2, err := NewServers("127.0.0.1", port, append(shortServerOpts(), WithLogger(NopLogger()), WithInsecureDefaults(true))...)
 	if err != nil {
 		t.Fatalf("监听重启后的服务端失败: %v", err)
 	}
@@ -461,7 +461,7 @@ func TestIntegrationBacklogPersistence(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = s2.Stop() })
 
-	c2, err := NewClient(host, append(clientOpts, WithLogger(NopLogger()))...)
+	c2, err := NewClient(host, append(clientOpts, WithLogger(NopLogger()), WithInsecureDefaults(true))...)
 	if err != nil {
 		t.Fatalf("NewClient c2: %v", err)
 	}

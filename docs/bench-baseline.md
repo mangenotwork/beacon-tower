@@ -15,7 +15,7 @@
 ```bash
 cd udp
 go vet ./...                                   # 通过
-go test ./... -count=1 -timeout 300s           # 全绿，约 2.5s
+go test ./... -count=1 -timeout 300s           # 全绿，约 8s
 go test ./... -count=3 -timeout 300s           # 反复跑，无 flake
 go test -run TestIntegration -v -count=1       # 弱网/重连/持久化场景观测值
 go test -bench . -benchmem -run '^$' -benchtime=1s
@@ -40,27 +40,27 @@ go test -cover ./... -count=1                  # 覆盖率
 | `assembler_test.go` | 分片重组器：乱序/重复/缺片/超时/容量淘汰/64KiB 60 片/并发恰好一次 complete |
 | `internal/testproxy/` | 弱网代理（丢包/延迟/抖动/乱序/复制 + 按方向确定性丢弃），12 个用例 |
 
-覆盖率（`go test -cover ./...`）：`udp` **72.6%**，`internal/testproxy` **88.5%**。
+覆盖率（`go test -cover ./...`）：`udp` **75.0%**，`internal/testproxy` **88.5%**。
 未覆盖主要集中在少量日志/错误分支；目标 ≥80% 留在后续补测。
 
 ## 2. 微基准（本机单次，`-benchtime=1s`）
 
 | 基准 | ns/op | 内存/op | allocs/op |
 | --- | --- | --- | --- |
-| `SealOpenPacket`（256B 负载，AES-256-GCM 封+解，30B 头） | 1,144 | 3,256 B | 11 |
-| `EncodePayload/64B`（JSON+zlib 池化） | 6,839 | 809 B | 6 |
-| `EncodePayload/512B` | 12,179 | 3,315 B | 7 |
-| `DecodePayload/512B` | 15,785 | 43,128 B | 21 |
-| `IDGenerator` | 17.71 | 0 B | 0 |
-| `BacklogAddDel` | 231.1 | 253 B | 3 |
-| `BacklogPending64` | 1,437 | 3,712 B | 65 |
-| `EndToEndPut`（Put→服务端 handler） | 30,439 | 139,440 B | 77 |
+| `SealOpenPacket`（256B 负载，AES-256-GCM 封+解，30B 头） | 1,148 | 3,256 B | 11 |
+| `EncodePayload/64B`（JSON+zlib 池化） | 6,026 | 808 B | 6 |
+| `EncodePayload/512B` | 11,899 | 3,338 B | 7 |
+| `DecodePayload/512B` | 15,645 | 43,128 B | 21 |
+| `IDGenerator` | 16.78 | 0 B | 0 |
+| `BacklogAddDel` | 218.9 | 253 B | 3 |
+| `BacklogPending64` | 1,343 | 3,712 B | 65 |
+| `EndToEndPut`（Put→服务端 handler） | 30,168 | 137,269 B | 77 |
 
 ## 3. 端到端与可靠性（测试观测值）
 
 | 场景 | v0.1 实测 | v0.0.3 基线 |
 | --- | --- | --- |
-| 单客户端 Put 吞吐 | **32,855 put/s** | 2,419 put/s |
+| 单客户端 Put 吞吐 | **33,147 put/s** | 2,419 put/s |
 | 首个 Put 被确定性丢弃 → 补发送达 | **≈100ms** | 4.79s |
 | ACK 丢失后服务端 handler 执行次数 | **1 次**（msgID 去重） | 2 次（重复业务） |
 | Notice ACK 丢失重试后客户端 handler | **1 次** | 无去重（可能重复） |
@@ -137,3 +137,19 @@ go test -cover ./... -count=1                  # 覆盖率
 - 性能相关改动合并后重跑 §0 命令，用同表格式更新，并在 PR 描述引用。
 - 数字只做同机前后对比；跨机比较无意义。
 - 新发现的缺陷：补 `knownbugs` 风格的复现用例（默认跳过或直接断言），并在 §4/§6 登记。
+
+## 9. SEC-01 ~ SEC-09 安全验证（本轮补充）
+
+| 能力 | 实现 | 验证 |
+| --- | --- | --- |
+| 随机源（SEC-01） | crypto/rand 生成握手 nonce/会话盐/bootstrap 盐/限速 key 无关；无 math/rand | wire_test 盐随机性、`TestSEC01RandomSourcesDistinct` |
+| 加密与密钥强度（SEC-02） | AES-256-GCM；secret 最短 16B；KDF=SHA-256→HMAC；默认凭据构造即 `ErrInsecureDefaults` | `TestSEC02InsecureDefaultsRejected`、wire_test 密钥派生/篡改拒绝 |
+| 凭据不明文（SEC-03） | connectCode/nonce 在 AEAD 负载内；线上看不到明文凭据 | `TestSEC03CredentialsEncryptedOnWire` |
+| 防重放（SEC-04） | 每包 counter + 64 位窗口；分片/重传各自独立 counter | wire_test 重放窗口（顺序/乱序/并发） |
+| 凭据不落日志（SEC-05） | 只提示「默认凭据不安全」，从不打印 secret/connectCode | `TestSEC05LogsDoNotLeakCredentials` |
+| 双向认证（SEC-06） | 客户端校验服务端回显的 16B challenge nonce；可选 `WithServerName` 身份校验 | `TestSEC06ServerIdentityChecks`（错误 nonce/错误名称/合法/重放忽略） |
+| 抗滥用（SEC-07） | 每 IP 令牌桶限速（默认关闭，可配 rate/burst/IdleTTL，key 上限 4096）、`Stats.RateLimited`、握手应答防放大（>4× 请求丢弃） | `TestSEC07RateLimit`、netguard_test 限速语义 |
+| 准入名单（SEC-08） | IP/CIDR v4+v6 黑白名单 + 客户端名称黑白名单，deny 优先、非法条目构造报错 | `TestSEC08ACL` 六个子场景、netguard_test ACL |
+| 密钥/连接码轮换（SEC-09） | `Servers.RotateSecret(new, grace)`（旧密钥宽限期可握手、已有会话不受影响）、`RotateConnectCode`、`Client.RotateSecret`（强制重握手）；无包级全局状态，会话/限速桶按超时清理 | `TestSEC09SecretRotation`（已有会话、客户端轮换、新/旧密钥、宽限期外拒绝） |
+
+性能影响：安全能力只作用于握手/每包前的轻量判断（限速桶 1 次 map+mutex、ACL 只读、nonce 校验 16B），端到端 Put 仍为 **33,147 put/s（0 lost）**；`SealOpenPacket` 1,148 ns/op。

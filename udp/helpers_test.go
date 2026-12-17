@@ -10,9 +10,10 @@ import (
 const testSecret = "0123456789abcdef"
 
 // startTestServers 启动一个随机端口的服务端，Cleanup 时 Stop。
+// 测试默认显式允许不安全默认凭据（WithInsecureDefaults），生产环境必须配置 WithConnectCode/WithSecret。
 func startTestServers(tb testing.TB, opts ...Option) *Servers {
 	tb.Helper()
-	args := append([]Option{WithLogger(NopLogger())}, opts...)
+	args := append([]Option{WithLogger(NopLogger()), WithInsecureDefaults(true)}, opts...)
 	s, err := NewServers("127.0.0.1", 0, args...)
 	if err != nil {
 		tb.Fatalf("NewServers: %v", err)
@@ -28,7 +29,7 @@ func startTestServers(tb testing.TB, opts ...Option) *Servers {
 // startTestClient 启动一个客户端，Cleanup 时 Stop。
 func startTestClient(tb testing.TB, host string, opts ...Option) *Client {
 	tb.Helper()
-	args := append([]Option{WithLogger(NopLogger())}, opts...)
+	args := append([]Option{WithLogger(NopLogger()), WithInsecureDefaults(true)}, opts...)
 	c, err := NewClient(host, args...)
 	if err != nil {
 		tb.Fatalf("NewClient(%q): %v", host, err)

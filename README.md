@@ -8,14 +8,17 @@
 ## 特性
 
 - **认证加密** — AES-256-GCM AEAD；密钥由 `secret` 经 `SHA-256` + `HMAC-SHA256` 派生，握手时服务端下发 8 字节随机会话盐；完整 30 字节包头以 AAD 参与认证；不再有明文签名、DES-ECB、明文连接码。
+- **挑战-应答双向认证** — 每次握手客户端发送 16 字节随机 `client_nonce`（在 AEAD 密文内），服务端在应答中原样回显、客户端常数时间校验；客户端还可用 `WithServerName` 校验服务端名称。凭据（连接码/nonce）只存在于 AEAD 密文中，明文包头与日志都不含凭据。
 - **防重放** — 每个会话每个数据报（含每个分片）携带单调递增 `counter`，接收端用 64 位滑动窗口去重；过旧、重复的包直接丢弃并计数。
 - **可靠投递** — `Put` 先写入实例级积压再发送；服务端按「客户端 name + msgID」去重（断线重连后仍有效），ACK 丢失后的重传不会重复执行业务；未确认消息由独立补发循环（默认 50ms 一轮）在线重传，同一消息两次重传间隔至少 `heartbeat/2`。
 - **大消息分片** — 单条消息超出单个分片容量时自动分片，接收端按包头 `msgID` 重组（默认单条 ≤ 64 KiB，可配 1 KiB–1 MiB）；每片独立 AEAD 与独立 `counter`，分片丢失靠整条消息重传与 msgID 去重补齐。
 - **断线补发** — 积压可落盘（`长度 + CRC32 + JSON` 追加写），`Stop` 时压缩整理；重启或重连后自动补发。内存积压有上限，弱网恢复按批补发，避免瞬间雪崩。
 - **可嵌入** — `New` 只构造（`NewServers` 额外 bind 端口），`Start` / `Run` / `Wait` / `Stop`（幂等）；不接管信号、不 `os.Exit`，信号与退出流程由宿主程序决定。
 - **实例隔离** — 没有任何包级全局状态（旧版的 `signMap` / `backlog` / `GetDataMap` / `NoticeDataMap` 均已移除）；同进程可跑多个 `Servers` / `Client` 实例。
-- **可观测** — 可注入 `Logger`（默认 stderr，可静默/分级）；`Stats()` 暴露收发包、丢弃、解包错误、认证失败、重放计数；`OnLineTable()` 返回 `name@addr` 在线快照。
-- **可配置** — 函数式 `Option`，心跳、超时、重试、`maxDatagram`、单条消息上限 `maxMessage`、重组超时/并发组数、积压上限/目录/批量、重连退避、ID 节点号均可配；默认值见 [udp/config.go](./udp/config.go)。
+- **访问控制与抗滥用** — 默认凭据（内置 `connectCode` + `defaultSecret`）在构造时直接返回 `ErrInsecureDefaults`，必须显式配置凭据（仅开发/测试可 `WithInsecureDefaults(true)` 放行）；服务端可选每 IP 令牌桶限速、握手应答超请求 4 倍即丢弃防放大；IP（精确 IP/CIDR v4/v6）与客户端名称黑白名单，deny 优先。
+- **密钥轮换** — 服务端 `RotateSecret(newSecret, grace)` 在宽限期内兼容旧密钥、已建立会话不受影响；`RotateConnectCode(code)` 换连接码；客户端 `RotateSecret(newSecret)` 立即用新密钥重新握手。
+- **可观测** — 可注入 `Logger`（默认 stderr，可静默/分级）；`Stats()` 暴露收发包、丢弃、解包错误、认证失败、重放、限速丢弃计数；`OnLineTable()` 返回 `name@addr` 在线快照。
+- **可配置** — 函数式 `Option`，心跳、超时、重试、`maxDatagram`、单条消息上限 `maxMessage`、重组超时/并发组数、积压上限/目录/批量、重连退避、ID 节点号，以及凭据、ACL、限速等安全项均可配；默认值见 [udp/config.go](./udp/config.go)。
 - **轻量** — 固定 30 字节明文头 + AEAD 负载，单数据报默认 ≤ 1200 字节（避免 IP 分片）；大消息自动分片，无需业务层拆分；编解码只依赖标准库（`encoding/json`、`compress/zlib`、`crypto/*`）。
 
 ---
@@ -45,11 +48,12 @@ import (
 
 func main() {
 	// NewServers 只构造并绑定 UDP 端口，尚未启动收发循环。
-	// connectCode / secret 双端必须一致；不配置时使用不安全的默认值并打印告警。
+	// connectCode / secret 双端必须一致且必须显式配置：使用内置默认凭据会直接返回
+	// ErrInsecureDefaults（仅开发/测试可显式 WithInsecureDefaults(true) 放行）。
 	s, err := udp.NewServers("0.0.0.0", 12345,
 		udp.WithName("center"),
 		udp.WithConnectCode("dev-connect-code"),
-		udp.WithSecret("dev-secret-at-least-8-bytes"),
+		udp.WithSecret("dev-secret-at-least-16-bytes"),
 	)
 	if err != nil {
 		log.Fatal("NewServers: ", err)
@@ -100,10 +104,12 @@ import (
 
 func main() {
 	// NewClient 只解析目标地址；Start 时才建立 UDP socket 并发起握手。
+	// secret 至少 16 字节；使用内置默认凭据同样会返回 ErrInsecureDefaults。
 	c, err := udp.NewClient("127.0.0.1:12345",
 		udp.WithName("node1"),
 		udp.WithConnectCode("dev-connect-code"),
-		udp.WithSecret("dev-secret-at-least-8-bytes"),
+		udp.WithSecret("dev-secret-at-least-16-bytes"),
+		udp.WithServerName("center"),    // 可选：校验握手应答中的服务端名称（SEC-06 双向认证）
 		udp.WithBacklogDir("./backlog"), // 不配置则积压仅存内存
 	)
 	if err != nil {
@@ -151,7 +157,7 @@ func main() {
 
 ### 运行说明
 
-1. 先启动服务端，再启动客户端；两端 `connectCode` 与 `secret` 必须完全一致，否则握手静默失败（双方只会累积认证失败计数，不会回错误包）。
+1. 先启动服务端，再启动客户端；两端 `connectCode` 与 `secret` 必须完全一致且显式配置（`secret` ≥ 16 字节；使用内置默认凭据时两端都会在构造阶段返回 `ErrInsecureDefaults`），否则握手静默失败（双方只会累积认证失败计数，不会回错误包）。
 2. `Client.Start()` 会**立即**发起首次 `Connect`（不再等待第一个心跳周期）；若服务端未就绪或凭据不一致，客户端会按退避持续重试，期间 `Get` 返回 `ErrNotConnected` 属正常。
 3. `_examples/` 目录仍是 **v0.0.3 旧 API**（`SetServersConf`、`udp.Info`、无错误返回的 `Put` 等），**已过期、不能编译**；它将在 v0.3 重写，CI 目前也不校验该目录。请以上面的示例为准，不要参考 `_examples/`。
 
@@ -194,7 +200,7 @@ func main() {
 
 | 值 | 指令 | 用途 |
 | --- | --- | --- |
-| `0x0` | connect | 首次握手（bootstrap 包，负载为 `connectCode` 原文，非 JSON） |
+| `0x0` | connect | 首次握手（bootstrap 包；负载为 JSON：`code`（连接码）+ 16 B 随机 `client_nonce`，都在 AEAD 密文内） |
 | `0x1` | put | 客户端上报（需要服务端 ACK） |
 | `0x2` | reply | 应答：ACK / Get 响应 / 连接应答 |
 | `0x3` | heartbeat | 心跳（保活 + 触发服务端刷新 `lastSeen`） |
@@ -209,7 +215,8 @@ func main() {
 | get | `label`、`param`（请求参数；应答统一走 reply） |
 | notice | `label`、`data` |
 | reply | `type`（应答的指令）、`state_code`、`handler_code`（Get 处理器首返回值）、`data` |
-| connect 应答 | `session_salt`（8 字节服务端随机盐） |
+| connect 请求 | `code`（连接码）、`client_nonce`（16 B 随机挑战，服务端必须回显） |
+| connect 应答 | `client_nonce`（回显挑战）、`session_salt`（8 字节服务端随机盐）、`server_name`（服务端名称，供客户端可选校验） |
 
 **完整数据报大小**：session 包 `30 + 16 + len(明文分片)`；bootstrap 包 `30 + 8 + 16 + len(明文)`。默认 `maxDatagram=1200` 时，单个分片的明文上限为 `1200 − 30 − 16 = **1154 字节**`（bootstrap 额外 8 字节盐 → **1146 字节**）。单分片超限在编码阶段返回 `ErrPacketTooLarge`；整条消息超过 `maxMessage` 返回 `ErrMessageTooLarge`（二者都不会静默发送，修复 v0.0.3 的超长包静默发送缺陷），见「消息分片与重组」。
 
@@ -227,25 +234,30 @@ nonce        = counter(4B 大端) || salt(8B)
 AAD          = 完整 30 字节包头（bootstrap 包再追加包头后的 8 字节盐）
 ```
 
-- `secret` 至少 8 字节（`WithSecret` 校验），双端一致；内部 `SHA-256` 哈希后再用 `HMAC-SHA256` 派生，密钥长度固定 32 字节。
-- 所有随机盐、随机数使用 `crypto/rand`（不再用 `math/rand`）。
+- `secret` 至少 **16 字节**（`WithSecret` 校验，短于 `minSecretLen=16` 返回 `ErrInvalidSecret`），双端一致；内部 `SHA-256` 哈希后再用 `HMAC-SHA256` 派生，密钥长度固定 32 字节。内置默认 `secret` 长度合规但属于公开的不安全凭据，只能用 `WithInsecureDefaults(true)` 显式放行（见下文「凭据保护」）。
+- 所有随机盐、随机数使用 `crypto/rand`（不再用 `math/rand`）；`client_nonce` 为 16 字节随机值，`serverSalt` 与会话密钥相关。
 - AEAD/格式错误统一映射为内部 `ErrAuthFailed` / `ErrMalformedPacket`，错误文本只描述问题，**不包含** `secret`、`connectCode` 或密钥材料。
 
-### 3. 握手：connectCode + 会话盐
+### 3. 握手：connectCode + 挑战-应答（SEC-03/06）
 
 ```
 Client                                          Servers
-  |  Connect(bootstrap, counter=0, msgID=0, 不分片, 负载=connectCode)  --->  用 bootstrapKey 解密，常数时间比较 connectCode
+  |  Connect(bootstrap, counter=0, msgID=0, 不分片, 负载={code, client_nonce}) --->  用 bootstrapKey 解密
+  |                                                        多密钥尝试：当前密钥 → 宽限期内的旧密钥（SEC-09）
+  |                                                        常数时间比较 connectCode；校验来源 IP/客户端名称 ACL
   |                                                            生成 8B 随机 serverSalt，派生 sessionKey，登记会话
-  |  <---  Reply(bootstrap, counter=0, msgID=0, 不分片, 负载={session_salt})  用 bootstrapKey 加密
-  派生 sessionKey，Connected()=true
+  |  <---  Reply(bootstrap, counter=0, msgID=0, 不分片, 负载={client_nonce, session_salt, server_name})
+  校验 client_nonce 回显（防伪造/重放服务端）、可选校验 server_name（WithServerName），派生 sessionKey，Connected()=true
   |  Heartbeat(session)  ---------------------------->  刷新 lastSeen，回 Reply(heartbeat)
 ```
 
+- **挑战-应答**：客户端每次握手生成 16 字节随机 `client_nonce`（在 AEAD 密文内发送），服务端在连接应答中原样回显；客户端用 `crypto/subtle` 常数时间比较回显值，不一致即拒绝（计入 `AuthFailures`），从而避免伪造/重放的握手应答被接受。`handleConnectReply` 在已连接后会直接忽略重复/重放的连接应答，防止旧应答把会话密钥回退。
+- **服务端身份校验**：客户端可通过 `WithServerName(name)` 要求应答中的 `server_name` 与期望一致（名称规则同 `WithName`：≤ 7 字节、不含 `@`），不一致则拒绝（SEC-06 双向认证）；不配置则不校验名称，只依赖 nonce 回显与预共享密钥。
 - 双方通过预共享 `secret` 隐式互证：只有持有一致 `secret` 的对端才能生成可解密的 bootstrap 包。
-- 握手包**从不分片**（连接码很小，且解密前无法用会话密钥重组）。
+- 握手包**从不分片**（连接码与 nonce 很小，且解密前无法用会话密钥重组）。
 - 每次成功握手（含重连）都会生成新的 `serverSalt` → 新的 `sessionKey`，旧会话的包在新会话中不可用。
-- `connectCode` 错误或 `secret` 不一致时，服务端只累积认证失败计数、不回任何错误包；客户端持续按退避重试。详见「观测与排障」。
+- 服务端按「当前密钥 → `RotateSecret` 宽限期内的旧密钥」顺序逐个尝试解密 connect 包，用能成功解密的那把 PSK 派生会话密钥；`connectCode` 用常数时间比较。
+- `connectCode` 错误、`secret` 不在可接受集合、IP/名称被拒绝时，服务端只累积 `AuthFailures`、不回任何错误包；客户端持续按退避重试。详见「观测与排障」。
 
 ### 4. 重放防护
 
@@ -254,10 +266,36 @@ Client                                          Servers
 - 由于每次重连都会换会话盐/密钥，旧会话抓包无法在新会话重放。
 - 被拒绝的重放包计入 `Stats().Replays`，认证/格式失败计入 `Stats().AuthFailures`。
 
-### 5. 凭据保护
+### 5. 凭据保护与不安全默认值（SEC-02/03/05）
 
-- 启动日志只提示「使用默认连接码/密钥（不安全）」，**不打印** `connectCode` / `secret`；错误信息同样脱敏。
-- 默认凭据为 `connectCode="c"`、`secret="12345678"`，**仅供本地开发**，生产必须通过 `WithConnectCode` / `WithSecret` 配置。
+- 凭据（`connectCode`、`client_nonce`）只出现在 AEAD 密文内；30 字节明文包头不含任何凭据，抓包看不到连接码、`secret` 或密钥材料。
+- 日志与错误信息同样脱敏：握手成功/失败、密钥轮换、限速丢弃只记录名称/地址/原因，**不打印** `connectCode` / `secret` / 会话盐 / 密钥。错误文本只描述问题（如「AEAD verification failed」）。
+- 默认凭据为 `connectCode="c"` + 内置 `defaultSecret`（见 [udp/config.go](./udp/config.go)，值固定且公开）。**未显式配置时构造直接失败**：`NewServers` / `NewClient` 返回 `ErrInsecureDefaults`；只配置一半（例如只设置 `WithSecret`）同样失败——`usingInsecureDefaults` 只要 `connectCode` 或 `secret` 任一仍是默认值即判定不安全。
+- 仅本地开发/测试可显式 `WithInsecureDefaults(true)` 放行，此时启动日志会打印一条「使用默认连接码/密钥（已显式允许，不安全）」告警；生产环境必须通过 `WithConnectCode` + `WithSecret` 配置真实凭据（`secret` ≥ 16 字节）。
+
+### 6. 服务端限速与握手防放大（SEC-07）
+
+- **每 IP 令牌桶限速**：`WithRateLimit(perSecond, burst)` 启用；`perSecond=0` 表示关闭（**默认关闭**，此时 `burst` 无意义），`perSecond<0` 返回 `ErrInvalidArgument`；启用时 `perSecond>0` 且 `burst>=1`。每个来源 IP 独立一个桶，首次出现的 IP 桶是满的（`burst` 个令牌）。
+- 令牌按 `(now − last) × perSecond` 补充、上限 `burst`；空闲超过 `WithRateLimitIdleTTL`（默认 `5m`）的桶会被惰性/定期回收，key 表另有硬上限（4096）并按最久未访问淘汰，保证内存有界。
+- 超限的数据报在**解密前**直接丢弃，只累加 `Stats().RateLimited`，不回任何错误（不给攻击者反馈），合法客户端在令牌回补后自动恢复。
+- **握手防放大**：服务端生成连接应答后，若应答数据报长度超过对应请求的 **4 倍**（正常应答约为请求的 1~2 倍），则丢弃该应答并计入 `PacketErrors`，避免小请求触发大应答的反射放大攻击。
+- 限速与 IP ACL 都在解密前生效，对伪造包/垃圾包洪泛同样有效。
+
+### 7. IP / 名称黑白名单（SEC-08）
+
+- `WithIPAllowList(list)` / `WithIPDenyList(list)`：服务端按来源 IP 过滤，条目支持**精确 IPv4/IPv6 地址与 CIDR 网段**（如 `127.0.0.1`、`10.0.0.0/8`、`2001:db8::/32`）。
+- `WithNameAllowList(list)` / `WithNameDenyList(list)`：按握手包头里的客户端 `name` 做**精确匹配**（名称是 AEAD AAD 覆盖的包头字段，被篡改会被认证失败拦下）；不支持通配/前缀。
+- 判定规则：`deny` 优先于 `allow`；`allow` 为空表示不施加白名单限制（`deny` 仍生效）。IP 由 `aclRules` 判断（`nil`/非法长度 IP 一律拒绝）；名称由精确集合判断。
+- 条目在**构造时解析**（`newACLRules` → `parseACLEntry`），任一条目既不是合法 IP 也不是合法 CIDR 时，`NewServers` 返回 `ErrInvalidArgument`（错误信息含条目文本、不含任何凭据）；解析后规则只读，可被多 goroutine 并发使用。
+- 被 ACL 拒绝的握手计入 `AuthFailures`（IP 在解密前即拒绝；名称在解密并校验连接码后拒绝），均不回错误包。
+
+### 8. 密钥与连接码轮换（SEC-09）
+
+- `Servers.RotateSecret(newSecret string, grace time.Duration) error`：服务端换用新 PSK；旧密钥在 `grace` 内仍可用于握手（便于客户端分批升级），`grace<=0` 表示立即停用旧密钥；`newSecret` 同样要求 ≥ 16 字节，否则返回 `ErrInvalidSecret`。
+- **已建立的会话不受轮换影响**：会话密钥由握手时的 serverSalt 从握手所用 PSK 派生，轮换只影响后续握手；旧会话按 `onlineTimeout` 自然过期。
+- `Servers.RotateConnectCode(code string) error`：立即换用新连接码，空字符串返回 `ErrInvalidConnectCode`；已建立会话不受影响。
+- `Client.RotateSecret(newSecret string) error`：客户端立即切到新 PSK 并主动断开、用新密钥重新握手；未确认消息留在积压中，重连后按新会话补发（期间 `Get` 返回 `ErrNotConnected`）。
+- 轮换需双端配合：旧密钥客户端在 grace 过后无法再握手（只会累积 `AuthFailures`）；ACL 是静态配置，轮换密钥/连接码不会改变 ACL。
 
 ---
 
@@ -383,6 +421,8 @@ Client                                          Servers
 | `Stats() Stats` | 实例统计快照 |
 | `LocalAddr() net.Addr` | 实际监听地址 |
 | `GetServersName() string` | 服务端名称（默认 `"servers"`） |
+| `RotateSecret(secret string, grace time.Duration) error` | 轮换预共享密钥；旧密钥在 `grace` 内仍可握手，`grace<=0` 立即停用；已建立会话不受影响 |
+| `RotateConnectCode(code string) error` | 轮换连接码；空字符串返回 `ErrInvalidConnectCode`；已建立会话不受影响 |
 
 ### Client
 
@@ -400,6 +440,7 @@ Client                                          Servers
 | `Stats() Stats` | 客户端统计快照 |
 | `LocalAddr() net.Addr` | 本地 socket 地址（`Start` 前为 nil） |
 | `GetName() string` | 客户端名称（默认 `"client"`） |
+| `RotateSecret(secret string) error` | 换用新 PSK 并立即重新握手；未确认消息保留在积压中，`secret` ≥ 16 字节 |
 
 ### 类型
 
@@ -409,7 +450,7 @@ Client                                          Servers
 | `ClientConnInfo` | `Name`、`Online bool`、`IP`、`Addr`、`LastTime int64`（Unix 秒）、`DiscardTime int64`（预留，当前未赋值） |
 | `NoticeRetry` | `MaxRetry int`、`RetryInterval time.Duration`；`nil` 表示使用实例默认配置 |
 | `NoticeResult` | `Total int`、`Acked []string`、`Failed []string`（元素为 `name@addr`） |
-| `Stats` | `PacketsReceived`、`PacketsSent`、`PacketsDropped`、`PacketErrors`、`AuthFailures`、`Replays`（均为 `uint64`） |
+| `Stats` | `PacketsReceived`、`PacketsSent`、`PacketsDropped`、`PacketErrors`、`AuthFailures`、`Replays`、`RateLimited`（均为 `uint64`） |
 | `Logger` | `Debugf/Infof/Warnf/Errorf`；默认 stderr；`NewTextLogger(w)`（info+）、`NewDebugLogger(w)`（debug+）、`NopLogger()` |
 
 ### 错误哨兵
@@ -419,7 +460,8 @@ Client                                          Servers
 | 错误 | 典型来源 |
 | --- | --- |
 | `ErrInvalidArgument` | 参数非法（空 label、nil handler、超时区间、配置值越界等） |
-| `ErrInvalidName` / `ErrInvalidSecret` / `ErrInvalidConnectCode` | `WithName` / `WithSecret` / `WithConnectCode` 校验失败 |
+| `ErrInvalidName` / `ErrInvalidSecret` / `ErrInvalidConnectCode` | `WithName` / `WithSecret`（< 16 字节）/ `WithConnectCode` 校验失败 |
+| `ErrInsecureDefaults` | `NewServers` / `NewClient` 仍在使用内置默认凭据且未显式 `WithInsecureDefaults(true)`（只配一半也会触发） |
 | `ErrPacketTooLarge` | 单个数据报（分片）编码后超过 `maxDatagram` |
 | `ErrMessageTooLarge` | 单条消息编码后超过 `maxMessage`，或分片数超过 `maxFragments`（`Put`/`Get`/`Notice` 等发送路径） |
 | `ErrVersionMismatch` | 收到的数据报版本字段不是 2（接收路径内部判定，计入 `PacketErrors`，不会从公开 API 返回） |
@@ -431,8 +473,9 @@ Client                                          Servers
 | `ErrNoticePartial` | `Notice`/`NoticeAll` 只送达部分目标（明细见 `NoticeResult`） |
 | `ErrClosed` | 实例已停止 / 停止后调用 `Start` / 等待中被停止 |
 | `ErrBacklogFull` / `ErrBacklogClosed` / `ErrPersistence` | `Put` 时积压满（纯内存模式）、积压已关闭、落盘失败 |
+| `ErrRateLimited` | 预留：服务端每 IP 限速丢弃**不对外返回**，仅用于内部统计/测试断言 |
 
-`udp/errors.go` 中还导出了内部/预留哨兵：`ErrMalformedPacket`、`ErrAuthFailed`、`ErrUnknownCommand`、`ErrEmptyPayload`、`ErrNotStarted`。正常 API 调用路径不会返回它们，分别用于内部包解析/认证失败分类与未来扩展；认证、重放、格式错误都计入 `Stats()`，不会把底层细节泄露给调用方。
+`udp/errors.go` 中还导出了内部/预留哨兵：`ErrMalformedPacket`、`ErrAuthFailed`、`ErrUnknownCommand`、`ErrEmptyPayload`、`ErrNotStarted`、`ErrRateLimited`。正常 API 调用路径不会返回它们，分别用于内部包解析/认证失败分类、限速统计与未来扩展；认证、重放、格式错误、限速丢弃都计入 `Stats()`，不会把底层细节泄露给调用方。
 
 ---
 
@@ -443,8 +486,16 @@ Client                                          Servers
 | Option | 适用 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `WithName(name)` | 两端 | 服务端 `"servers"` / 客户端 `"client"` | 最长 7 字节，不能含 `@`；客户端名称还会拼成积压文件名，因此不能含路径分隔符（否则 `NewClient` 报错） |
-| `WithConnectCode(code)` | 两端 | `"c"` | 非空；双端一致；默认值仅供开发 |
-| `WithSecret(secret)` | 两端 | `"12345678"` | ≥ 8 字节；双端一致；经 KDF 派生 AES-256 密钥 |
+| `WithConnectCode(code)` | 两端 | `"c"`（仅在 `WithInsecureDefaults(true)` 下可用） | 非空；双端一致；默认值仅供开发/测试 |
+| `WithSecret(secret)` | 两端 | 无默认（内置不安全 `defaultSecret` 仅 `WithInsecureDefaults(true)` 下可用） | ≥ **16 字节**；双端一致；经 KDF 派生 AES-256 密钥 |
+| `WithInsecureDefaults(allow)` | 两端 | `false` | 显式允许内置默认连接码/密钥（仅开发/测试）；为 `true` 时允许构造，若仍在使用默认凭据会打印告警 |
+| `WithServerName(name)` | 客户端 | 空（不校验） | 期望的服务端名称；非空时校验握手应答中的 `server_name`，规则同 `WithName`（≤7 字节、不含 `@`） |
+| `WithIPAllowList(list)` | 服务端 | 空（不限制） | 来源 IP 白名单：精确 IP 或 CIDR（v4/v6）；与 deny 同时命中时 deny 优先 |
+| `WithIPDenyList(list)` | 服务端 | 空 | 来源 IP 黑名单；非法条目使 `NewServers` 返回 `ErrInvalidArgument` |
+| `WithNameAllowList(list)` | 服务端 | 空（不限制） | 客户端名称白名单（精确匹配） |
+| `WithNameDenyList(list)` | 服务端 | 空 | 客户端名称黑名单（精确匹配，优先于 allow） |
+| `WithRateLimit(perSecond, burst)` | 服务端 | 关闭（`perSecond=0`） | 每 IP 令牌桶；启用时 `perSecond>0` 且 `burst>=1`，负值返回 `ErrInvalidArgument`；超出丢弃并计入 `Stats().RateLimited` |
+| `WithRateLimitIdleTTL(d)` | 服务端 | `5m` | 限速桶空闲回收阈值，必须 > 0 |
 | `WithLogger(l)` | 两端 | stderr 文本日志（info 级） | 传 `NopLogger()` 静默；可自定义实现 |
 | `WithMaxDatagram(n)` | 两端 | `1200` | 取值范围 `[256, 9000]`；含 30 B 头与 16 B tag（bootstrap 包另加 8 B 盐）；决定单分片明文上限 `n − 46` |
 | `WithMaxMessage(n)` | 两端 | `65536`（64 KiB） | 单条消息（编码后）上限，取值范围 `[1024, 1048576]`（1 KiB–1 MiB）；超出返回 `ErrMessageTooLarge` |
@@ -474,8 +525,8 @@ Client                                          Servers
 
 ### 日志
 
-- 默认输出到 stderr，格式 `时间 [级别] 消息`；`NewTextLogger(w)` 输出 info 及以上，`NewDebugLogger(w)` 额外输出 debug（含握手、超时、下发失败等细节），`NopLogger()` 全部丢弃。
-- 启动仅提示默认凭据不安全；成功握手、重连、关闭、积压落盘失败等有明确日志。**不会**输出 `connectCode` / `secret` / 密钥 / 盐。
+- 默认输出到 stderr，格式 `时间 [级别] 消息`；`NewTextLogger(w)` 输出 info 及以上，`NewDebugLogger(w)` 额外输出 debug（含握手、超时、ACL 拒绝、防放大丢弃、下发失败等细节），`NopLogger()` 全部丢弃。
+- 成功握手、重连、关闭、积压落盘失败、密钥/连接码轮换（只提示「已轮换、不打印内容」）等有明确日志。启动日志仅在**显式允许并使用默认凭据**时打印一条「使用默认连接码/密钥（已显式允许，不安全）」告警。**不会**输出 `connectCode` / `secret` / `client_nonce` / 密钥 / 盐。
 
 ### Stats
 
@@ -484,8 +535,9 @@ Client                                          Servers
 | `PacketsReceived` / `PacketsSent` | 收到/发出的 UDP 数据报数 |
 | `PacketsDropped` | 收包队列满，或应答 channel 满导致的丢弃 |
 | `PacketErrors` | 解包/业务分发中的格式或逻辑错误 |
-| `AuthFailures` | AEAD 校验失败、会话不存在、连接码/名称不匹配 |
+| `AuthFailures` | AEAD 校验失败、会话不存在、连接码/名称不匹配、IP/名称被 ACL 拒绝、nonce 回显校验失败 |
 | `Replays` | 被 64 位重放窗口拒绝的重复/过旧 `counter` |
+| `RateLimited` | 服务端每 IP 限速丢弃的数据报数（仅在启用 `WithRateLimit` 时增长；限速在解密前生效） |
 
 ### 在线表
 
@@ -503,6 +555,10 @@ Client                                          Servers
 | 服务端 `Get` 返回 `ErrTimeout` | 客户端不在线、客户端未注册对应 Get 处理器、大应答分片丢失/重组超时 | 检查在线表与客户端 debug 日志；必要时调用方重试；确认 `maxMessage` 足够容纳应答 |
 | `Notice` 返回 `ErrNoticePartial` | 部分节点在重试上限内未 ACK（离线、丢包或大消息分片未凑齐） | 查看 `NoticeResult.Failed` 中的 `name@addr`；必要时调大重试次数/重组超时 |
 | `Replays` 持续增长 | 网络重复包/攻击，或抓包重放 | 检查网络；少量增长通常来自重复数据报 |
+| `NewServers` / `NewClient` 返回 `ErrInsecureDefaults` | 仍在使用内置默认连接码/密钥（或只配置了一半） | 显式配置 `WithConnectCode` + `WithSecret`（`secret` ≥ 16 字节）；仅开发/测试可 `WithInsecureDefaults(true)` |
+| 合法客户端一直连不上且 `AuthFailures` 增长 | 连接码/密钥不一致、旧密钥已过轮换宽限期、来源 IP/客户端名称被 ACL 拒绝 | 检查 `WithIPAllowList`/`WithIPDenyList`、`WithNameAllowList`/`WithNameDenyList` 与 `RotateSecret` 的 grace；开 debug 日志看 ACL 拒绝/名称不符 |
+| `RateLimited` 增长且部分客户端握手失败 | 触发每 IP 限速（默认关闭） | 确认 `WithRateLimit(perSecond, burst)` 与来源 IP；限速丢弃不回错误包，令牌回补后自动恢复；NAT 后多客户端共享同一 IP 桶 |
+| 客户端日志告警「nonce 校验失败」 | 收到伪造/重放的连接应答，或 `WithServerName` 与服务端名称不符 | 检查网络中间人；确认客户端 `WithServerName` 与服务端 `WithName` 一致 |
 | 进程退出后积压丢失 | 未调用 `Stop()`（SIGKILL 无法捕获） | 宿主程序监听退出信号并调用 `Stop()`；或依赖服务端去重保证重放不重复执行 |
 
 ---
@@ -513,7 +569,7 @@ Client                                          Servers
 2. **压缩开关双端必须一致**：不一致会导致解包失败，连握手应答都无法解析。
 3. **至少一次语义，不保证「恰好一次」**：重复消息可能到达；「业务不重复执行」依赖服务端去重窗口（每客户端名称 4096 个 msgID，超出窗口的旧重放可能被再次执行）和客户端 Notice 去重窗口（4096）。积压内已确认 ID 集合上限 8192，重启后旧确认记录可能被重放，同样由服务端去重兜底。
 4. **不保证顺序**：积压是 FIFO，但在线重传与网络乱序可能让同一 label 的消息乱序到达，业务侧如需顺序请自行排序或拆 label。
-5. **默认凭据不安全**：`connectCode="c"`、`secret="12345678"` 仅用于开发；未修改时启动会打印告警。日志不会打印凭据。
+5. **默认凭据必须显式允许**：内置默认 `connectCode="c"` + `defaultSecret` 在构造阶段直接返回 `ErrInsecureDefaults`（只配置一半也一样）；仅 `WithInsecureDefaults(true)` 可在开发/测试中放行，且启动日志会打印告警。生产必须配置 `WithConnectCode` + `WithSecret`（`secret` ≥ 16 字节）。日志不会打印凭据。
 6. **握手失败静默**：`connectCode`/`secret` 错误或名称不匹配时服务端不回错误包，客户端只会在内部重试；只能从服务端 `Stats().AuthFailures` 与客户端 `Connected()` 状态观察。
 7. **握手/重连节奏**：`Start()` 会立即发起首次 `Connect`；断线重连由「tick = min(心跳周期, 最小重连退避)」驱动并按指数退避（默认 500ms → 10s），不是固定心跳周期。
 8. **服务端选项不做端别校验**：`WithBacklogDir`、`WithReconnectBackoff` 等纯客户端选项传给 `Servers` 会被忽略而不报错（`applyOptions` 目前不区分端别）。
@@ -522,7 +578,11 @@ Client                                          Servers
 11. **`Get` 处理器返回的 `int` 未作为业务错误码透出**：非 0 只会让调用方拿到 `ErrRemoteError`，具体值仅在错误文本中（DX-03 计划项）。
 12. **`_examples/` 已过期**：仍是 v0.0.3 API，不能编译运行，将在 v0.3 重写并由 CI 校验；当前不要参考。
 13. **TCP 未实现**：[tcp/](./tcp) 目前仅有版本文件，README 不再承诺「规划中」的 TCP 能力，是否保留目录待 v0.4 决策。
-14. **未实现的能力**（PLAN 中列出的后续版本项）：顺序语义、事件 Hook、IP/name 黑白名单与限速、密钥轮换、其余 API 的 `Context` 化、Prometheus/expvar 指标示例等。
+14. **未实现的能力**（PLAN 中列出的后续版本项）：顺序语义、事件 Hook、其余 API 的 `Context` 化、Prometheus/expvar 指标示例等。
+15. **限速默认关闭且按 IP 粒度**：不配置 `WithRateLimit` 时不限速；启用后每个来源 IP 一个令牌桶，**没有**按客户端名称的独立限速；NAT/代理后多个客户端共享同一个桶可能互相影响。桶空闲回收默认 `5m`，key 表硬上限 4096（按最久未访问淘汰）。
+16. **ACL 是静态配置**：IP/名称黑白名单只在 `NewServers` 构造时解析，运行期不能增删条目（修改需重建实例）；非法条目令构造失败；名称是精确匹配，不支持通配/前缀。
+17. **密钥轮换需双端配合**：`Servers.RotateSecret` 的旧密钥只在 `grace` 内可用于握手，grace 过后旧客户端无法再握手（只能改配置重连）；已建立会话不受轮换影响，按 `onlineTimeout` 自然过期。`Client.RotateSecret` 会立即断线重连，期间 `Get` 返回 `ErrNotConnected`、`Put` 仍先入积压并重连后补发。
+18. **握手防放大是固定阈值**：服务端丢弃长度超过请求 4 倍的连接应答（正常约 1~2 倍），阈值不按链路/流量自适应；异常压缩比或极端配置下可能误伤，需要时确认双端 `WithCompression`/分片参数一致，并从服务端 `PacketErrors` 观察。
 
 ---
 
@@ -550,10 +610,18 @@ Client                                          Servers
 | 超长包 | 静默发送并被截断/丢弃 | 单分片超 `maxDatagram` 返回 `ErrPacketTooLarge`，整条消息超 `maxMessage` 返回 `ErrMessageTooLarge`，均不发送 |
 | 日志 | 包级 `udp.Info` / `udp.Error` / `SetLogFile` / `CloseLog` | 实例级 `Logger` 注入（`WithLogger`、`NewTextLogger`、`NewDebugLogger`、`NopLogger`），默认 stderr |
 | 导出面 | `PacketEncoder`、`PacketDecrypt`、`DesECBEncrypt/Decrypt`、`Sign*`、`ObjToByte`、`ByteToObj`、`ID64`、`GetDataMap`、`NoticeDataMap` 等 | 均已移除/不导出；协议细节收敛为内部实现，对外只保留本文档列出的 API |
+| 安全默认值 | 使用默认 `connectCode`/`secret` 仅打印告警，仍可启动 | 构造时返回 `ErrInsecureDefaults`（`NewServers`/`NewClient`）；开发/测试需显式 `WithInsecureDefaults(true)` |
+| `secret` 最短长度 | 8 字节 | **16 字节**（`minSecretLen`）；更短返回 `ErrInvalidSecret` |
+| 握手认证 | 无挑战-应答；连接码在明文负载中 | 16 B 随机 `client_nonce`（在 AEAD 内）、服务端回显、客户端常数时间校验；连接码只在 AEAD 内；可选 `WithServerName` 校验服务端名称 |
+| 访问控制 | 无 | `WithIPAllowList`/`WithIPDenyList`（精确 IP 或 CIDR v4/v6）、`WithNameAllowList`/`WithNameDenyList`（deny 优先，allow 空 = 不限制） |
+| 限速与防放大 | 无 | `WithRateLimit(perSecond, burst)`（每 IP 令牌桶，默认关闭）、`WithRateLimitIdleTTL`（默认 5m）；握手应答超请求 4 倍丢弃 |
+| 密钥/连接码轮换 | 无 | `Servers.RotateSecret(newSecret, grace)` / `RotateConnectCode(code)`；`Client.RotateSecret(newSecret)` |
+| `Stats` | 收/发/丢弃/解包错误/认证失败/重放 | 新增 `RateLimited`（服务端每 IP 限速丢弃数） |
+| 错误哨兵 | — | 新增 `ErrInsecureDefaults`、`ErrRateLimited`（内部统计用，不对外返回） |
 | 默认通知重试 | 10 次 / 100 ms | 3 次 / 200 ms |
 | 默认 Get 超时 | 1000 ms | 1500 ms |
 
-迁移步骤建议：① 先升级服务端并同时升级所有客户端（或灰度期间双端口并行部署两套实例）；② 把所有 `SetServersConf`/`SetClientConf` 改为 `Option`；③ 去掉对 `Run()` 阻塞与信号的依赖，改由宿主调用 `Start`/`Stop`；④ 检查所有 `Put`/`Get`/处理器注册的返回值并处理 `error`；⑤ 需要断线补发的客户端显式配置 `WithBacklogDir`，并按「客户端名称唯一 + 目录隔离」规划文件名；⑥ 更新 `connectCode` / `secret` 为真实凭据。
+迁移步骤建议：① 先升级服务端并同时升级所有客户端（或灰度期间双端口并行部署两套实例）；② 把所有 `SetServersConf`/`SetClientConf` 改为 `Option`；③ 去掉对 `Run()` 阻塞与信号的依赖，改由宿主调用 `Start`/`Stop`；④ 检查所有 `Put`/`Get`/处理器注册的返回值并处理 `error`；⑤ 需要断线补发的客户端显式配置 `WithBacklogDir`，并按「客户端名称唯一 + 目录隔离」规划文件名；⑥ 更新 `connectCode` / `secret` 为真实凭据（`secret` ≥ 16 字节；不要依赖默认凭据，否则构造返回 `ErrInsecureDefaults`）；⑦ 对外网/多租户场景评估启用 `WithRateLimit` 与 IP/名称 ACL，并为 `RotateSecret` 规划轮换宽限期。
 
 > 本版同时包含原计划 v0.2 的 REL-05/REL-06（线格式 v2 + 消息分片重组），因此任何按旧方案（短明文头）构建的中间版本也**无法互通**：双端必须一起升级到本版，没有兼容开关。
 
@@ -566,7 +634,7 @@ Client                                          Servers
 | v0.0.1 | UDP 协议基础实现、示例 |
 | v0.0.2 | 打包发布、`Put` 回调增加 `ClientInfo` |
 | v0.0.3 | 旧稳定版：明文签名头、DES-ECB、包级全局状态（本次重构的基线） |
-| **v0.1.0（当前代码）** | **「可信」重构**：AEAD 线格式 v2（30 B 包头，msgID/分片字段在包头）、会话盐握手、防重放、消息分片与重组（原计划 v0.2 的 REL-05/REL-06 提前并入）、实例隔离、`Start/Wait/Stop` 生命周期（含 `WaitContext`/`StopContext`）、错误返回、实例级积压与持久化（独立补发循环）、msgID 去重、逐目标 ACK 的 Notice、`Option` 配置、Logger 注入、`Stats`/在线表。`udp/version.go` 返回 `v0.1.0` |
+| **v0.1.0（当前代码）** | **「可信」重构**：AEAD 线格式 v2（30 B 包头，msgID/分片字段在包头）、会话盐握手、防重放、消息分片与重组（原计划 v0.2 的 REL-05/REL-06 提前并入）、实例隔离、`Start/Wait/Stop` 生命周期（含 `WaitContext`/`StopContext`）、错误返回、实例级积压与持久化（独立补发循环）、msgID 去重、逐目标 ACK 的 Notice、§4.2 安全加固（SEC-01~09：默认凭据拒绝、挑战-应答双向认证、每 IP 限速与握手防放大、IP/名称 ACL、密钥/连接码轮换）、`Option` 配置、Logger 注入、`Stats`/在线表。`udp/version.go` 返回 `v0.1.0` |
 
 > 子模块尚未打 `udp/v0.1.0` 之类的 tag（仓库现有 tag 为 `v0.0.1`–`v0.0.3`），tag 策略见 [PLAN.md](./PLAN.md) ENG-05。
 >
@@ -592,6 +660,7 @@ beacon-tower/
 │   ├── id.go                  # 雪花 ID 生成器（实例级）
 │   ├── client.go              # 客户端：状态机、心跳/重连、Put/Get/Notice
 │   ├── servers.go             # 服务端：worker pool、会话表、去重、Notice/Get
+│   ├── netguard.go            # IP/名称黑白名单（ACL）与每 IP 令牌桶限速
 │   ├── backlog.go             # 实例级积压与 name.udb 持久化
 │   ├── version.go
 │   ├── internal/testproxy/    # 仅测试用的弱网 UDP 代理
@@ -614,7 +683,7 @@ go test ./... -count=1 -timeout 300s
 go test -bench . -benchmem -run '^$' ./...
 ```
 
-弱网/重连/去重场景的集成用例在 [udp/integration_test.go](./udp/integration_test.go)，线格式/重放窗口用例在 [udp/wire_test.go](./udp/wire_test.go)，积压恢复用例在 [udp/backlog_test.go](./udp/backlog_test.go)，分片端到端与重组器用例分别在 [udp/fragmentation_test.go](./udp/fragmentation_test.go)、[udp/assembler_test.go](./udp/assembler_test.go)。当前 v0.1 的性能基线、覆盖率与缺陷修复验证见 [docs/bench-baseline.md](./docs/bench-baseline.md)（含 v0.0.3 对比数据）。
+弱网/重连/去重场景的集成用例在 [udp/integration_test.go](./udp/integration_test.go)，线格式/重放窗口用例在 [udp/wire_test.go](./udp/wire_test.go)，积压恢复用例在 [udp/backlog_test.go](./udp/backlog_test.go)，分片端到端与重组器用例分别在 [udp/fragmentation_test.go](./udp/fragmentation_test.go)、[udp/assembler_test.go](./udp/assembler_test.go)，ACL/限速用例在 [udp/netguard_test.go](./udp/netguard_test.go)，SEC-01~09 安全用例在 [udp/security_test.go](./udp/security_test.go)。当前 v0.1 的性能基线、覆盖率与缺陷修复验证见 [docs/bench-baseline.md](./docs/bench-baseline.md)（含 v0.0.3 对比数据）。
 
 ## License
 
