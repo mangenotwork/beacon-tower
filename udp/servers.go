@@ -48,6 +48,10 @@ type Servers struct {
 	dedupMu sync.Mutex
 	dedups  map[string]*dedupSet
 
+	// 可观测性（OBS-01/02）：事件 Hook 与 RTT 近似分位。
+	events eventEmitter
+	rtt    rttTracker
+
 	// 安全（SEC-02/06/07/08/09）：凭据可轮换；ACL/限速在构造时解析。
 	secretMu        sync.RWMutex
 	secretCur       string
@@ -109,15 +113,16 @@ func newBaseSession(key wireKey) *baseSession {
 	return &baseSession{key: key, recv: newReplayWindow()}
 }
 
-// sealMessage 用会话密钥封一个消息分片；发送计数器在会话内单调递增（重放防护的另一半）。
+// sealMessage 用会话密钥封一个消息分片，返回同时使用的 counter（供轨迹/观测）。
+// 发送计数器在会话内单调递增（重放防护的另一半）。
 func (b *baseSession) sealMessage(cmd commandCode, name string, msgID uint64,
-	fragIndex, fragTotal uint16, payload []byte, maxDatagram int) ([]byte, error) {
+	fragIndex, fragTotal uint16, payload []byte, maxDatagram int) ([]byte, uint32, error) {
 	b.mu.Lock()
 	b.sendCounter++
 	counter := b.sendCounter
 	key := b.key
 	b.mu.Unlock()
-	return sealPacket(key, wireMeta{
+	wire, err := sealPacket(key, wireMeta{
 		Command:   cmd,
 		Name:      name,
 		Counter:   counter,
@@ -125,6 +130,7 @@ func (b *baseSession) sealMessage(cmd commandCode, name string, msgID uint64,
 		FragIndex: fragIndex,
 		FragTotal: fragTotal,
 	}, payload, maxDatagram)
+	return wire, counter, err
 }
 
 // sealBootstrapMessage 封一个握手包（bootstrap 密钥、counter 0、msgID 0、不分片）。
@@ -272,6 +278,13 @@ func (s *Servers) Start() error {
 	}
 	s.started = true
 
+	logWithFields(s.log, LogLevelInfo, "服务端生效配置", map[string]string{
+		"config": redactedConfigSummary(s.cfg, true),
+	})
+	if s.cfg.packetTrace {
+		logWithFields(s.log, LogLevelInfo, "数据报轨迹已开启（debug 级别输出，脱敏）", nil)
+	}
+
 	s.wg.Add(1)
 	go s.readLoop()
 	for i := 0; i < s.cfg.workers; i++ {
@@ -340,8 +353,21 @@ func (s *Servers) StopContext(ctx context.Context) error {
 	}
 }
 
-// Stats 返回实例统计快照。
-func (s *Servers) Stats() Stats { return s.ctr.snapshot() }
+// Stats 返回实例统计快照（OBS-01）。
+func (s *Servers) Stats() Stats {
+	st := s.ctr.snapshot()
+	s.mu.RLock()
+	st.OnlineClients = len(s.sessions)
+	s.mu.RUnlock()
+	st.RTT = s.rtt.snapshot()
+	return st
+}
+
+// OnEvent 注册事件 Hook（OBS-02）：覆盖旧 Hook；回调同步执行且会被 recover，不能阻塞。
+func (s *Servers) OnEvent(fn func(Event)) { s.events.set(fn) }
+
+// ClearEventHook 注销事件 Hook。
+func (s *Servers) ClearEventHook() { s.events.clear() }
 
 // PutHandleFunc 注册 Put 处理器；重复注册返回 ErrHandlerExists（不再 panic）。
 func (s *Servers) PutHandleFunc(label string, fn ServersPutFunc) error {
@@ -419,6 +445,7 @@ func (s *Servers) readLoop() {
 			return
 		}
 		s.ctr.addReceived()
+		s.ctr.addBytesReceived(n)
 		job := &serverJob{buf: buf, n: n, addr: cloneUDPAddr(addr)}
 		// PERF-01：队列满时按配置丢弃（默认）或阻塞（强背压）。
 		if s.cfg.queueFullPolicy == QueueFullBlock {
@@ -436,6 +463,7 @@ func (s *Servers) readLoop() {
 			buf = s.bufPool.Get().([]byte)
 		default:
 			s.ctr.addDropped()
+			s.events.emit(Event{Type: EventDrop, Addr: job.addr.String(), Reason: "queue full"})
 			s.bufPool.Put(buf)
 			buf = s.bufPool.Get().([]byte)
 		}
@@ -469,14 +497,20 @@ func (s *Servers) expireSessions(now time.Time) {
 		s.limiter.prune(now)
 	}
 	cutoff := now.Add(-s.cfg.onlineTimeout)
+	type expired struct{ name, addr string }
+	var expiredList []expired
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for addr, ss := range s.sessions {
 		ss.asm.prune(now)
 		if ss.lastSeenTime().Before(cutoff) {
 			s.removeSessionLocked(addr, ss)
-			s.log.Debugf("客户端超时离线: name=%q addr=%s", ss.name, ss.addr)
+			expiredList = append(expiredList, expired{name: ss.name, addr: addr})
 		}
+	}
+	s.mu.Unlock()
+	for _, e := range expiredList {
+		s.log.Debugf("客户端超时离线: name=%q addr=%s", e.name, e.addr)
+		s.events.emit(Event{Type: EventDisconnect, Name: e.name, Addr: e.addr, Reason: "online timeout"})
 	}
 }
 
@@ -510,21 +544,25 @@ func (s *Servers) handleJob(job *serverJob) {
 	// SEC-07：每 IP 限速（默认关闭）+ SEC-08：IP 黑白名单（在解密前即可拒绝）。
 	if s.limiter != nil && !s.limiter.allow(job.addr.IP.String(), time.Now()) {
 		s.ctr.addRateLimited()
+		s.events.emit(Event{Type: EventDrop, Addr: job.addr.String(), Reason: "rate limited"})
 		return
 	}
 	if s.acl != nil && !s.acl.allowIP(job.addr.IP) {
 		s.ctr.addAuthFail()
+		s.events.emit(Event{Type: EventAuthFailure, Addr: job.addr.String(), Reason: "ip acl denied"})
 		return
 	}
 
 	cmd, bootstrap, err := peekWireHeader(job.buf, job.n)
 	if err != nil {
 		s.ctr.addError()
+		s.events.emit(Event{Type: EventDrop, Addr: job.addr.String(), Reason: "bad header: " + err.Error()})
 		return
 	}
 	if bootstrap {
 		if cmd != commandConnect {
 			s.ctr.addError()
+			s.events.emit(Event{Type: EventDrop, Addr: job.addr.String(), Reason: "bootstrap non-connect"})
 			return
 		}
 		s.handleConnect(job, cmd)
@@ -534,12 +572,14 @@ func (s *Servers) handleJob(job *serverJob) {
 	ss := s.sessionOf(job.addr.String())
 	if ss == nil {
 		s.ctr.addAuthFail()
+		s.events.emit(Event{Type: EventAuthFailure, Addr: job.addr.String(), Reason: "no session"})
 		return
 	}
 	pkt, err := openPacket(ss.key, false, job.buf[:job.n], job.n)
 	if err != nil {
 		if errors.Is(err, ErrAuthFailed) {
 			s.ctr.addAuthFail()
+			s.events.emit(Event{Type: EventAuthFailure, Name: ss.name, Addr: ss.addr, Reason: "aead verification"})
 		} else {
 			s.ctr.addError()
 		}
@@ -555,9 +595,13 @@ func (s *Servers) handleJob(job *serverJob) {
 	}
 	if pkt.Name != ss.name {
 		s.ctr.addAuthFail()
+		s.events.emit(Event{Type: EventAuthFailure, Name: pkt.Name, Addr: ss.addr, Reason: "name mismatch"})
 		return
 	}
 	ss.touch()
+	if s.cfg.packetTrace {
+		tracePacketRx(s.log, "server", pkt, job.n)
+	}
 
 	if pkt.FragTotal > 1 {
 		// 已处理过该消息的重复分片（ACK 丢失后的整条重传）：直接补 ACK，不再重组。
@@ -589,7 +633,9 @@ func (s *Servers) handleJob(job *serverJob) {
 	case commandReply:
 		s.handleReply(ss, job.addr, pkt.MsgID, pkt.Data)
 	default:
-		s.ctr.addError()
+		s.ctr.addUnknownCommand()
+		s.events.emit(Event{Type: EventDrop, Name: ss.name, Addr: ss.addr,
+			Reason: "unknown command: " + pkt.Command.String()})
 	}
 }
 
@@ -614,28 +660,36 @@ func (s *Servers) handleConnect(job *serverJob, cmd commandCode) {
 	}
 	if !matched || pkt.Command != cmd {
 		s.ctr.addAuthFail()
+		s.events.emit(Event{Type: EventAuthFailure, Addr: job.addr.String(), Reason: "bootstrap decrypt"})
 		return
+	}
+	if s.cfg.packetTrace {
+		tracePacketRx(s.log, "server", pkt, job.n)
 	}
 
 	// SEC-03/06：连接码与客户端 nonce 都在 AEAD 内；服务端回显 nonce 供客户端校验。
 	var req connectRequestPayload
 	if err := decodePayload(pkt.Data, s.cfg.compression, &req); err != nil {
 		s.ctr.addError()
+		s.events.emit(Event{Type: EventDrop, Addr: job.addr.String(), Reason: "bad connect payload"})
 		return
 	}
 	name := pkt.Name
 	if name == "" || len(req.ClientNonce) < 8 || len(req.ClientNonce) > 64 {
 		s.ctr.addError()
+		s.events.emit(Event{Type: EventDrop, Addr: job.addr.String(), Reason: "bad name/nonce"})
 		return
 	}
 	code := s.currentConnectCode()
 	if subtle.ConstantTimeCompare([]byte(req.Code), []byte(code)) != 1 {
 		s.ctr.addAuthFail()
+		s.events.emit(Event{Type: EventAuthFailure, Name: name, Addr: job.addr.String(), Reason: "connect code mismatch"})
 		return
 	}
 	if !s.nameAllowed(name) {
 		s.ctr.addAuthFail()
 		s.log.Debugf("客户端名称被准入名单拒绝: name=%q addr=%s", name, job.addr)
+		s.events.emit(Event{Type: EventAuthFailure, Name: name, Addr: job.addr.String(), Reason: "name acl denied"})
 		return
 	}
 
@@ -653,9 +707,11 @@ func (s *Servers) handleConnect(job *serverJob, cmd commandCode) {
 	}
 
 	ss := newServerSession(job.addr, name, key, s.assemblyConfig())
+	var replaced *serverSession
 	s.mu.Lock()
 	if old, ok := s.sessions[ss.addr]; ok {
 		s.removeSessionLocked(ss.addr, old)
+		replaced = old
 	}
 	s.sessions[ss.addr] = ss
 	if byName, ok := s.names[name]; ok {
@@ -665,7 +721,16 @@ func (s *Servers) handleConnect(job *serverJob, cmd commandCode) {
 	}
 	s.mu.Unlock()
 
+	if replaced != nil {
+		// 同一地址重连：旧会话被替换，等价于一次断开（OBS-02）。
+		s.events.emit(Event{Type: EventDisconnect, Name: replaced.name, Addr: replaced.addr, Reason: "replaced by new session"})
+	}
+
 	s.log.Debugf("客户端握手成功: name=%q addr=%s", name, ss.addr)
+	logWithFields(s.log, LogLevelInfo, "session established", map[string]string{
+		"role": "server", "name": name, "addr": ss.addr,
+	})
+	s.events.emit(Event{Type: EventConnect, Name: name, Addr: ss.addr})
 
 	payload, err := encodePayload(connectReplyPayload{
 		ClientNonce: req.ClientNonce,
@@ -687,6 +752,7 @@ func (s *Servers) handleConnect(job *serverJob, cmd commandCode) {
 	if len(wire) > 4*job.n {
 		s.ctr.addError()
 		s.log.Debugf("丢弃异常放大的握手应答: reply=%d request=%d", len(wire), job.n)
+		s.events.emit(Event{Type: EventDrop, Addr: job.addr.String(), Reason: "amplification guard"})
 		return
 	}
 	if _, err := s.conn.WriteToUDP(wire, job.addr); err != nil {
@@ -791,7 +857,9 @@ func (s *Servers) handleHeartbeat(ss *serverSession, msgID uint64) {
 	}
 	if err := s.writeMessage(ss, commandReply, msgID, payload); err != nil {
 		s.ctr.addError()
+		return
 	}
+	s.ctr.addGetSuccess()
 }
 
 // handlePing 立即回一个空应答，供客户端测量 RTT（DX-07）。
@@ -803,7 +871,9 @@ func (s *Servers) handlePing(ss *serverSession, msgID uint64) {
 	}
 	if err := s.writeMessage(ss, commandReply, msgID, payload); err != nil {
 		s.ctr.addError()
+		return
 	}
+	s.ctr.addGetSuccess()
 }
 
 func (s *Servers) handlePut(ss *serverSession, msgID uint64, data []byte, packetSize int) {
@@ -830,6 +900,8 @@ func (s *Servers) handlePut(ss *serverSession, msgID uint64, data []byte, packet
 	s.handleMu.RUnlock()
 	if !ok {
 		s.log.Warnf("收到未注册的 put label=%q（客户端会按 badReq 丢弃该消息）", req.Label)
+		s.ctr.addDropped()
+		s.events.emit(Event{Type: EventDrop, Name: ss.name, Addr: ss.addr, Reason: "unregistered put label"})
 		s.replyCode(ss, commandPut, msgID, stateCodeBadReq)
 		return
 	}
@@ -851,17 +923,20 @@ func (s *Servers) callPutHandler(fn ServersPutFunc, info *ClientInfo, body []byt
 			status = StatusHandlerError
 			s.ctr.addError()
 			s.log.Errorf("put handler panic: %v", r)
+			s.events.emit(Event{Type: EventHandlerError, Name: info.Name, Addr: info.Addr.String(), Reason: "put handler panic"})
 		}
 	}()
 	if err := fn(s, info, body); err != nil {
 		s.ctr.addError()
 		s.log.Warnf("put handler 返回错误（label/客户端见上下文）: %v", err)
+		s.events.emit(Event{Type: EventHandlerError, Name: info.Name, Addr: info.Addr.String(), Reason: "put handler error"})
 		return StatusHandlerError
 	}
 	return StatusOK
 }
 
 func (s *Servers) handleGetRequest(ss *serverSession, msgID uint64, data []byte) {
+	s.ctr.addGetRequest()
 	var req getPayload
 	if err := decodePayload(data, s.cfg.compression, &req); err != nil {
 		s.ctr.addError()
@@ -879,6 +954,8 @@ func (s *Servers) handleGetRequest(ss *serverSession, msgID uint64, data []byte)
 	s.handleMu.RUnlock()
 	if !ok {
 		s.log.Warnf("收到未注册的 get label=%q", req.Label)
+		s.ctr.addDropped()
+		s.events.emit(Event{Type: EventDrop, Name: ss.name, Addr: ss.addr, Reason: "unregistered get label"})
 		s.replyCode(ss, commandGet, msgID, stateCodeBadReq)
 		return
 	}
@@ -891,6 +968,7 @@ func (s *Servers) handleGetRequest(ss *serverSession, msgID uint64, data []byte)
 				panicked = true
 				s.ctr.addError()
 				s.log.Errorf("get handler panic: %v", r)
+				s.events.emit(Event{Type: EventHandlerError, Name: ss.name, Addr: ss.addr, Reason: "get handler panic"})
 			}
 		}()
 		resp.HandlerCode, resp.Data = fn(s, req.Param)
@@ -912,7 +990,9 @@ func (s *Servers) handleGetRequest(ss *serverSession, msgID uint64, data []byte)
 	}
 	if err := s.writeMessage(ss, commandReply, msgID, payload); err != nil {
 		s.ctr.addError()
+		return
 	}
+	s.ctr.addGetSuccess()
 }
 
 func (s *Servers) handleReply(ss *serverSession, addr *net.UDPAddr, msgID uint64, data []byte) {
@@ -943,6 +1023,7 @@ func (s *Servers) handleReply(ss *serverSession, addr *net.UDPAddr, msgID uint64
 			return
 		}
 		notice.ack(addr.String())
+		s.ctr.addNoticeAcked()
 	default:
 		s.ctr.addError()
 	}
@@ -956,7 +1037,9 @@ func (s *Servers) replyCode(ss *serverSession, cmd commandCode, msgID uint64, st
 	}
 	if err := s.writeMessage(ss, commandReply, msgID, payload); err != nil {
 		s.ctr.addError()
+		return
 	}
+	s.ctr.addGetSuccess()
 }
 
 // writeMessage 把一个完整消息按 chunkSize 分片、逐片 AEAD 封装并发送。
@@ -971,7 +1054,7 @@ func (s *Servers) writeMessage(ss *serverSession, cmd commandCode, msgID uint64,
 	}
 	total := uint16(len(chunks))
 	for i, chunk := range chunks {
-		wire, err := ss.sealMessage(cmd, s.cfg.name, msgID, uint16(i), total, chunk, s.cfg.maxDatagram)
+		wire, counter, err := ss.sealMessage(cmd, s.cfg.name, msgID, uint16(i), total, chunk, s.cfg.maxDatagram)
 		if err != nil {
 			return fmt.Errorf("封会话包失败: %w", err)
 		}
@@ -979,6 +1062,13 @@ func (s *Servers) writeMessage(ss *serverSession, cmd commandCode, msgID uint64,
 			return fmt.Errorf("发送会话包失败: %w", err)
 		}
 		s.ctr.addSent()
+		s.ctr.addBytesSent(len(wire))
+		if s.cfg.packetTrace {
+			tracePacketTx(s.log, "server", wireMeta{
+				Command: cmd, Name: s.cfg.name, MsgID: msgID,
+				FragIndex: uint16(i), FragTotal: total, Counter: counter,
+			}, len(wire))
+		}
 	}
 	return nil
 }
@@ -1113,6 +1203,8 @@ func (s *Servers) getFromSession(ctx context.Context, timeout time.Duration, ss 
 	if err := s.writeMessage(ss, commandGet, id, payload); err != nil {
 		return nil, err
 	}
+	start := time.Now()
+	s.ctr.addGetRequest()
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -1124,8 +1216,11 @@ func (s *Servers) getFromSession(ctx context.Context, timeout time.Duration, ss 
 		if r.handlerCode != HandlerOK {
 			return r.data, &RemoteError{Status: StatusOK, HandlerCode: r.handlerCode}
 		}
+		s.ctr.addGetSuccess()
+		s.rtt.observe(time.Since(start))
 		return r.data, nil
 	case <-timer.C:
+		s.ctr.addGetTimeout()
 		return nil, fmt.Errorf("%w: Get label=%q name=%q", ErrTimeout, label, ss.name)
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -1240,6 +1335,8 @@ func (s *Servers) noticeTargets(targets []*serverSession, label string, data []b
 					if err := s.writeMessage(ss, commandNotice, id, payload); err != nil {
 						s.ctr.addError()
 						s.log.Debugf("notice 下发失败: name=%q addr=%s err=%v", ss.name, ss.addr, err)
+					} else {
+						s.ctr.addNoticeSent()
 					}
 				}
 			}()
@@ -1264,6 +1361,7 @@ func (s *Servers) noticeTargets(targets []*serverSession, label string, data []b
 			if attempt >= maxRetry {
 				res := pending.result()
 				if len(res.Failed) > 0 {
+					s.ctr.addNoticeFailed(len(res.Failed))
 					return res, ErrNoticePartial
 				}
 				return res, nil

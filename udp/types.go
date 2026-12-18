@@ -40,15 +40,28 @@ type NoticeResult struct {
 	Failed []string
 }
 
-// Stats 是实例运行统计快照（只读，用于排障与监控）。
+// Stats 是实例运行统计快照（OBS-01：只读，用于排障、监控与 Prometheus 导出）。
 type Stats struct {
 	PacketsReceived uint64
 	PacketsSent     uint64
 	PacketsDropped  uint64
+	BytesReceived   uint64
+	BytesSent       uint64
 	PacketErrors    uint64
 	AuthFailures    uint64
 	Replays         uint64
 	RateLimited     uint64 // 被服务端每 IP 限速丢弃的数据报数（SEC-07）
+	UnknownCommands uint64 // 未知指令丢弃数
+	Retransmissions uint64 // 在线重传次数（未 ACK 消息的整条重发）
+	GetRequests     uint64 // 发起与接收的 Get 请求总数
+	GetSuccesses    uint64 // Get 成功应答数
+	GetTimeouts     uint64 // Get 超时数
+	NoticeSent      uint64 // Notice 实际写出的目标次数（含重试）
+	NoticeAcked     uint64 // Notice 收到 ACK 的目标次数
+	NoticeFailed    uint64 // Notice 最终失败的目标数
+	BacklogLength   int    // 客户端当前内存积压条数（服务端为 0）
+	OnlineClients   int    // 服务端在线客户端数（客户端为 0/1）
+	RTT             RTTStats
 }
 
 // counters 是实例级原子计数器。
@@ -56,29 +69,59 @@ type counters struct {
 	received    uint64
 	sent        uint64
 	dropped     uint64
+	bytesRecv   uint64
+	bytesSent   uint64
 	errors      uint64
 	authFail    uint64
 	replays     uint64
 	rateLimited uint64
+	unknown     uint64
+	retrans     uint64
+	getRequests uint64
+	getSuccess  uint64
+	getTimeout  uint64
+	noticeSent  uint64
+	noticeAck   uint64
+	noticeFail  uint64
 }
 
-func (c *counters) addReceived()    { atomic.AddUint64(&c.received, 1) }
-func (c *counters) addSent()        { atomic.AddUint64(&c.sent, 1) }
-func (c *counters) addDropped()     { atomic.AddUint64(&c.dropped, 1) }
-func (c *counters) addError()       { atomic.AddUint64(&c.errors, 1) }
-func (c *counters) addAuthFail()    { atomic.AddUint64(&c.authFail, 1) }
-func (c *counters) addReplay()      { atomic.AddUint64(&c.replays, 1) }
-func (c *counters) addRateLimited() { atomic.AddUint64(&c.rateLimited, 1) }
+func (c *counters) addReceived()           { atomic.AddUint64(&c.received, 1) }
+func (c *counters) addSent()               { atomic.AddUint64(&c.sent, 1) }
+func (c *counters) addDropped()            { atomic.AddUint64(&c.dropped, 1) }
+func (c *counters) addBytesReceived(n int) { atomic.AddUint64(&c.bytesRecv, uint64(n)) }
+func (c *counters) addBytesSent(n int)     { atomic.AddUint64(&c.bytesSent, uint64(n)) }
+func (c *counters) addError()              { atomic.AddUint64(&c.errors, 1) }
+func (c *counters) addAuthFail()           { atomic.AddUint64(&c.authFail, 1) }
+func (c *counters) addReplay()             { atomic.AddUint64(&c.replays, 1) }
+func (c *counters) addRateLimited()        { atomic.AddUint64(&c.rateLimited, 1) }
+func (c *counters) addUnknownCommand()     { atomic.AddUint64(&c.unknown, 1) }
+func (c *counters) addRetransmission()     { atomic.AddUint64(&c.retrans, 1) }
+func (c *counters) addGetRequest()         { atomic.AddUint64(&c.getRequests, 1) }
+func (c *counters) addGetSuccess()         { atomic.AddUint64(&c.getSuccess, 1) }
+func (c *counters) addGetTimeout()         { atomic.AddUint64(&c.getTimeout, 1) }
+func (c *counters) addNoticeSent()         { atomic.AddUint64(&c.noticeSent, 1) }
+func (c *counters) addNoticeAcked()        { atomic.AddUint64(&c.noticeAck, 1) }
+func (c *counters) addNoticeFailed(n int)  { atomic.AddUint64(&c.noticeFail, uint64(n)) }
 
 func (c *counters) snapshot() Stats {
 	return Stats{
 		PacketsReceived: atomic.LoadUint64(&c.received),
 		PacketsSent:     atomic.LoadUint64(&c.sent),
 		PacketsDropped:  atomic.LoadUint64(&c.dropped),
+		BytesReceived:   atomic.LoadUint64(&c.bytesRecv),
+		BytesSent:       atomic.LoadUint64(&c.bytesSent),
 		PacketErrors:    atomic.LoadUint64(&c.errors),
 		AuthFailures:    atomic.LoadUint64(&c.authFail),
 		Replays:         atomic.LoadUint64(&c.replays),
 		RateLimited:     atomic.LoadUint64(&c.rateLimited),
+		UnknownCommands: atomic.LoadUint64(&c.unknown),
+		Retransmissions: atomic.LoadUint64(&c.retrans),
+		GetRequests:     atomic.LoadUint64(&c.getRequests),
+		GetSuccesses:    atomic.LoadUint64(&c.getSuccess),
+		GetTimeouts:     atomic.LoadUint64(&c.getTimeout),
+		NoticeSent:      atomic.LoadUint64(&c.noticeSent),
+		NoticeAcked:     atomic.LoadUint64(&c.noticeAck),
+		NoticeFailed:    atomic.LoadUint64(&c.noticeFail),
 	}
 }
 

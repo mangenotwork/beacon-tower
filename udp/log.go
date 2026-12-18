@@ -4,9 +4,36 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 )
+
+// LogLevel 是日志级别（OBS-03；数值越小越详细）。
+type LogLevel int
+
+const (
+	LogLevelDebug LogLevel = iota
+	LogLevelInfo
+	LogLevelWarn
+	LogLevelError
+)
+
+func (l LogLevel) String() string {
+	switch l {
+	case LogLevelDebug:
+		return "debug"
+	case LogLevelInfo:
+		return "info"
+	case LogLevelWarn:
+		return "warn"
+	case LogLevelError:
+		return "error"
+	default:
+		return "log"
+	}
+}
 
 // Logger 是可注入的日志接口（PLAN.md C6/C14：不吞错、不泄漏凭据、可按实例注入）。
 //
@@ -16,6 +43,12 @@ type Logger interface {
 	Infof(format string, args ...interface{})
 	Warnf(format string, args ...interface{})
 	Errorf(format string, args ...interface{})
+}
+
+// StructuredLogger 是可选的结构化日志扩展接口（OBS-03）：注入的 Logger 若实现它，
+// 库内部的事件/配置/包轨迹日志会以字段形式输出；否则退化为 key=value 文本。
+type StructuredLogger interface {
+	LogStructured(level string, msg string, fields map[string]string)
 }
 
 type nopLogger struct{}
@@ -31,44 +64,25 @@ func NopLogger() Logger { return nopLogger{} }
 type textLogger struct {
 	mu  sync.Mutex
 	w   io.Writer
-	min logLevel
+	min LogLevel
 }
 
-type logLevel int
-
-const (
-	logDebug logLevel = iota
-	logInfo
-	logWarn
-	logError
-)
-
-func (l logLevel) tag() string {
-	switch l {
-	case logDebug:
-		return "debug"
-	case logInfo:
-		return "info"
-	case logWarn:
-		return "warn"
-	case logError:
-		return "error"
-	default:
-		return "log"
-	}
-}
-
-// NewTextLogger 返回输出到 w 的文本日志器（对同一个 w 的写入串行化）。
+// NewTextLogger 返回输出到 w 的文本日志器（默认 info 级别）。
 func NewTextLogger(w io.Writer) Logger {
-	return &textLogger{w: w, min: logInfo}
+	return &textLogger{w: w, min: LogLevelInfo}
 }
 
 // NewDebugLogger 返回输出到 w、包含 debug 级别的文本日志器。
 func NewDebugLogger(w io.Writer) Logger {
-	return &textLogger{w: w, min: logDebug}
+	return &textLogger{w: w, min: LogLevelDebug}
 }
 
-func (l *textLogger) logf(level logLevel, format string, args ...interface{}) {
+// NewTextLoggerLevel 返回指定最低级别的文本日志器。
+func NewTextLoggerLevel(w io.Writer, level LogLevel) Logger {
+	return &textLogger{w: w, min: level}
+}
+
+func (l *textLogger) logf(level LogLevel, format string, args ...interface{}) {
 	if l == nil || l.w == nil || level < l.min {
 		return
 	}
@@ -77,18 +91,142 @@ func (l *textLogger) logf(level logLevel, format string, args ...interface{}) {
 	buf := make([]byte, 0, 256)
 	buf = append(buf, time.Now().Format("2006-01-02T15:04:05.000Z07:00")...)
 	buf = append(buf, " ["...)
-	buf = append(buf, level.tag()...)
+	buf = append(buf, level.String()...)
 	buf = append(buf, "] "...)
 	buf = append(buf, fmt.Sprintf(format, args...)...)
 	buf = append(buf, '\n')
 	_, _ = l.w.Write(buf)
 }
 
-func (l *textLogger) Debugf(format string, args ...interface{}) { l.logf(logDebug, format, args...) }
-func (l *textLogger) Infof(format string, args ...interface{})  { l.logf(logInfo, format, args...) }
-func (l *textLogger) Warnf(format string, args ...interface{})  { l.logf(logWarn, format, args...) }
-func (l *textLogger) Errorf(format string, args ...interface{}) { l.logf(logError, format, args...) }
+// LogStructured 实现 StructuredLogger：输出 `msg key=value ...`（字段按 key 排序，便于检索）。
+func (l *textLogger) LogStructured(level string, msg string, fields map[string]string) {
+	if l == nil || l.w == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	buf := make([]byte, 0, 256)
+	buf = append(buf, time.Now().Format("2006-01-02T15:04:05.000Z07:00")...)
+	buf = append(buf, " ["...)
+	buf = append(buf, level...)
+	buf = append(buf, "] "...)
+	buf = append(buf, msg...)
+	for _, k := range sortedKeys(fields) {
+		buf = append(buf, ' ')
+		buf = append(buf, k...)
+		buf = append(buf, '=')
+		buf = append(buf, fields[k]...)
+	}
+	buf = append(buf, '\n')
+	_, _ = l.w.Write(buf)
+}
+
+func (l *textLogger) Debugf(format string, args ...interface{}) {
+	l.logf(LogLevelDebug, format, args...)
+}
+func (l *textLogger) Infof(format string, args ...interface{}) {
+	l.logf(LogLevelInfo, format, args...)
+}
+func (l *textLogger) Warnf(format string, args ...interface{}) {
+	l.logf(LogLevelWarn, format, args...)
+}
+func (l *textLogger) Errorf(format string, args ...interface{}) {
+	l.logf(LogLevelError, format, args...)
+}
 
 func defaultLogger() Logger {
-	return &textLogger{w: os.Stderr, min: logInfo}
+	return &textLogger{w: os.Stderr, min: LogLevelInfo}
+}
+
+// levelFilterLogger 给自定义 Logger 套上最低级别过滤（OBS-03）。
+type levelFilterLogger struct {
+	next Logger
+	min  LogLevel
+}
+
+func (f levelFilterLogger) Debugf(format string, args ...interface{}) {
+	if f.min <= LogLevelDebug {
+		f.next.Debugf(format, args...)
+	}
+}
+func (f levelFilterLogger) Infof(format string, args ...interface{}) {
+	if f.min <= LogLevelInfo {
+		f.next.Infof(format, args...)
+	}
+}
+func (f levelFilterLogger) Warnf(format string, args ...interface{}) {
+	if f.min <= LogLevelWarn {
+		f.next.Warnf(format, args...)
+	}
+}
+func (f levelFilterLogger) Errorf(format string, args ...interface{}) {
+	f.next.Errorf(format, args...)
+}
+
+func (f levelFilterLogger) LogStructured(level string, msg string, fields map[string]string) {
+	if sl, ok := f.next.(StructuredLogger); ok {
+		sl.LogStructured(level, msg, fields)
+		return
+	}
+	logStructuredFallback(f.next, parseLogLevel(level), msg, fields)
+}
+
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func formatFields(fields map[string]string) string {
+	var b strings.Builder
+	for _, k := range sortedKeys(fields) {
+		b.WriteByte(' ')
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(fields[k])
+	}
+	return b.String()
+}
+
+// logWithFields 输出结构化日志：优先 StructuredLogger，否则退化为标准级别方法。
+// 事件/配置/包轨迹使用该路径（OBS-03）。
+func logWithFields(logger Logger, level LogLevel, msg string, fields map[string]string) {
+	if logger == nil {
+		return
+	}
+	if sl, ok := logger.(StructuredLogger); ok {
+		sl.LogStructured(level.String(), msg, fields)
+		return
+	}
+	logStructuredFallback(logger, level, msg, fields)
+}
+
+func parseLogLevel(level string) LogLevel {
+	switch level {
+	case LogLevelDebug.String():
+		return LogLevelDebug
+	case LogLevelWarn.String():
+		return LogLevelWarn
+	case LogLevelError.String():
+		return LogLevelError
+	default:
+		return LogLevelInfo
+	}
+}
+
+func logStructuredFallback(logger Logger, level LogLevel, msg string, fields map[string]string) {
+	text := msg + formatFields(fields)
+	switch level {
+	case LogLevelDebug:
+		logger.Debugf("%s", text)
+	case LogLevelInfo:
+		logger.Infof("%s", text)
+	case LogLevelWarn:
+		logger.Warnf("%s", text)
+	default:
+		logger.Errorf("%s", text)
+	}
 }

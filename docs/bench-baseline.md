@@ -40,30 +40,30 @@ go test -cover ./... -count=1                  # 覆盖率
 | `assembler_test.go` | 分片重组器：乱序/重复/缺片/超时/容量淘汰/64KiB 60 片/并发恰好一次 complete |
 | `internal/testproxy/` | 弱网代理（丢包/延迟/抖动/乱序/复制 + 按方向确定性丢弃），12 个用例 |
 
-覆盖率（`go test -cover ./...`）：`udp` **75.4%**，`internal/testproxy` **88.5%**。
+覆盖率（`go test -cover ./...`）：`udp` **75.9%**，`internal/testproxy` **88.5%**。
 未覆盖主要集中在少量日志/错误分支；目标 ≥80% 留在后续补测。
 
 ## 2. 微基准（本机单次，`-benchtime=1s`）
 
 | 基准 | ns/op | 内存/op | allocs/op |
 | --- | --- | --- | --- |
-| `SealOpenPacket`（256B 负载，AES-256-GCM 封+解，30B 头） | 1,096 | 3,256 B | 11 |
-| `EncodePayload/64B`（JSON+zlib 池化） | 6,170 | 790 B | 6 |
-| `EncodePayload/512B` | 12,494 | 3,337 B | 7 |
-| `DecodePayload/512B`（复用 flate reader，PERF-02） | 10,848 | 2,589 B | 15 |
-| `IDGenerator` | 16.61 | 0 B | 0 |
-| `BacklogAddDel` | 218.6 | 253 B | 3 |
-| `BacklogPending64` | 1,279 | 3,712 B | 65 |
-| `GetRoundTrip`（Get 完整往返） | 75,551 | 27,028 B | 71 |
-| `PingRoundTrip`（Ping 空包 RTT 往返） | 65,511 | 19,532 B | 51 |
-| `BacklogFlush64`（64 条批量落盘，关闭 fsync） | 244,044 | 90,135 B | 401 |
-| `EndToEndPut`（Put→服务端 handler） | 23,768 | 15,943 B | 64 |
+| `SealOpenPacket`（256B 负载，AES-256-GCM 封+解，30B 头） | 1,131 | 3,256 B | 11 |
+| `EncodePayload/64B`（JSON+zlib 池化） | 7,178 | 793 B | 6 |
+| `EncodePayload/512B` | 13,168 | 3,241 B | 7 |
+| `DecodePayload/512B`（复用 flate reader，PERF-02） | 12,145 | 2,590 B | 15 |
+| `IDGenerator` | 17.30 | 0 B | 0 |
+| `BacklogAddDel` | 255.4 | 253 B | 3 |
+| `BacklogPending64` | 1,738 | 3,712 B | 65 |
+| `GetRoundTrip`（Get 完整往返） | 83,007 | 21,677 B | 71 |
+| `PingRoundTrip`（Ping 空包 RTT 往返） | 69,018 | 24,327 B | 51 |
+| `BacklogFlush64`（64 条批量落盘，关闭 fsync） | 286,835 | 90,134 B | 401 |
+| `EndToEndPut`（Put→服务端 handler） | 26,185 | 14,207 B | 64 |
 
 ## 3. 端到端与可靠性（测试观测值）
 
 | 场景 | v0.1 实测 | v0.0.3 基线 |
 | --- | --- | --- |
-| 单客户端 Put 吞吐 | **42,075 put/s** | 2,419 put/s |
+| 单客户端 Put 吞吐 | **38,216 put/s** | 2,419 put/s |
 | 首个 Put 被确定性丢弃 → 补发送达 | **≈100ms** | 4.79s |
 | ACK 丢失后服务端 handler 执行次数 | **1 次**（msgID 去重） | 2 次（重复业务） |
 | Notice ACK 丢失重试后客户端 handler | **1 次** | 无去重（可能重复） |
@@ -155,7 +155,7 @@ go test -cover ./... -count=1                  # 覆盖率
 | 准入名单（SEC-08） | IP/CIDR v4+v6 黑白名单 + 客户端名称黑白名单，deny 优先、非法条目构造报错 | `TestSEC08ACL` 六个子场景、netguard_test ACL |
 | 密钥/连接码轮换（SEC-09） | `Servers.RotateSecret(new, grace)`（旧密钥宽限期可握手、已有会话不受影响）、`RotateConnectCode`、`Client.RotateSecret`（强制重握手）；无包级全局状态，会话/限速桶按超时清理 | `TestSEC09SecretRotation`（已有会话、客户端轮换、新/旧密钥、宽限期外拒绝） |
 
-性能影响：安全能力只作用于握手/每包前的轻量判断（限速桶 1 次 map+mutex、ACL 只读、nonce 校验 16B），端到端 Put 仍为 **42,075 put/s（0 lost）**；`SealOpenPacket` 1,096 ns/op。
+性能影响：安全能力只作用于握手/每包前的轻量判断（限速桶 1 次 map+mutex、ACL 只读、nonce 校验 16B），端到端 Put 仍为 **38,216 put/s（0 lost）**；`SealOpenPacket` 1,131 ns/op。
 ## 10. DX-02/03/06/07 易用性验证（本轮补充）
 
 | 能力 | 实现 | 验证 |
@@ -175,5 +175,16 @@ go test -cover ./... -count=1                  # 覆盖率
 | **PERF-04 基准门禁** | 新增 `BenchmarkGetRoundTrip` / `BenchmarkPingRoundTrip` / `BenchmarkBacklogFlush64`；新增 `benchgate` 工具 + CI 缓存基线回归门禁（25% 阈值、最小绝对差 1000 ns；首次无基线自动跳过） | benchgate 自比较 +0.0%、构造 2 倍回退正确 exit 1、缺基线跳过；`go test ./benchgate` 3 个单测通过 |
 | **PERF-05 积压持久化** | 批量写 + 每批 fsync 已有；新增 `WithBacklogFsync(bool)`（默认 true，可关闭换吞吐） | `TestPERF05BacklogFsyncOption`；`BenchmarkBacklogFlush64` 244,044 ns/op（64 条、关闭 fsync） |
 
-**目标对照**：单客户端 Put **42,075 put/s**（目标 ≥20k，已超过）；64 KiB 单消息已支持；1,000 在线客户端尚未做规模压测；覆盖率 `udp` **75.4%**。
+**目标对照**：单客户端 Put **38,216 put/s**（目标 ≥20k，已超过）；64 KiB 单消息已支持；1,000 在线客户端尚未做规模压测；覆盖率 `udp` **75.9%**。
 **注意**：`QueueFullBlock` 会阻塞读循环换取不丢包，实时性敏感场景仍建议默认 drop；解压输出/临时缓冲每条约 2.6KB 分配（已池化 flate 状态，后续可继续优化）。`bytes.Buffer` 未池化（返回值需交给调用方，池化要深拷贝、收益为负）；Notice 未引入全局定时器堆，但已无 per-message 常驻 goroutine。
+
+## 12. OBS-01 ~ OBS-04 可观测性验证（本轮补充）
+
+| 能力 | 实现 | 验证 |
+| --- | --- | --- |
+| Stats 快照（OBS-01） | 新增字节数、未知指令、重传次数、Get/Notice 成功与超时、积压长度、在线客户端数、RTT 近似分位（指数桶 P50/P95/P99/Avg/Max） | `TestOBS01StatsSnapshot`（客户端/服务端各计数与 RTT 单调性）、`TestOBS01RTTHistogram`（分位单调、Avg/Max、snapshot 只读） |
+| 事件 Hook（OBS-02） | Servers/Client `OnEvent`/`ClearEventHook`，6 类事件，同步 + recover | `TestOBS02Events`：connect（两端）、handler_error、auth/drop（原始 UDP 垃圾包）、disconnect（超时）、backlog_overflow（MemMax=1）全部触发 |
+| 日志分级/结构化/轨迹（OBS-03） | `WithLogLevel`（默认 Info，对注入 Logger 过滤）、`StructuredLogger`、`WithPacketTrace`、启动脱敏配置摘要 | `TestOBS03LogLevelAndPacketTrace`：debug 下输出配置与 packet rx/tx 轨迹、日志不含 secret/connectCode；Warn 级别不输出 debug 轨迹 |
+| 指标导出（OBS-04） | `Stats.PrometheusText(prefix)`（纯标准库）+ `_examples/metrics` 的 `/metrics` | `TestOBS04PrometheusText`（counter/gauge 文本、RTT 纳秒 gauge、空样本不导出分位）；metrics 示例实测 curl 返回 20+ 指标 |
+
+**性能影响**：埋点均为原子计数 + 一次 map/桶更新；`WithPacketTrace` 默认关闭且只在 debug 输出。端到端吞吐与上一轮同机波动范围内（本轮实测 38,216 put/s、0 lost），未改动热路径数据结构。

@@ -67,6 +67,8 @@ type options struct {
 	queueDepth      int
 	queueFullPolicy QueueFullPolicy // PERF-01：队列满时丢弃还是阻塞
 	logger          Logger
+	logLevel        LogLevel // OBS-03：日志最低级别
+	packetTrace     bool     // OBS-03：debug 级别打印数据报轨迹（脱敏）
 
 	heartbeat     time.Duration // 客户端心跳周期；服务端用于计算 onlineTimeout 下界
 	onlineTimeout time.Duration // 服务端剔除超时
@@ -117,6 +119,8 @@ func defaultOptions() options {
 		queueDepth:      defaultQueueDepth,
 		queueFullPolicy: QueueFullDrop,
 		logger:          nil,
+		logLevel:        LogLevelInfo,
+		packetTrace:     false,
 		heartbeat:       defaultHeartbeat,
 		onlineTimeout:   defaultOnlineTimeout,
 		scanInterval:    defaultScanInterval,
@@ -177,6 +181,25 @@ func WithSecret(secret string) Option {
 			return fmt.Errorf("%w: 至少 %d 字节", ErrInvalidSecret, minSecretLen)
 		}
 		o.secret = secret
+		return nil
+	}
+}
+
+// WithLogLevel 设置日志最低级别（OBS-03；默认 LogLevelInfo）。注入的自定义 Logger 也会被过滤。
+func WithLogLevel(level LogLevel) Option {
+	return func(o *options) error {
+		if level < LogLevelDebug || level > LogLevelError {
+			return fmt.Errorf("%w: logLevel 越界", ErrInvalidArgument)
+		}
+		o.logLevel = level
+		return nil
+	}
+}
+
+// WithPacketTrace 在 debug 级别打印每个数据报的轨迹（cmd/name/msgID/frag/counter/size，不含凭据）。
+func WithPacketTrace(enabled bool) Option {
+	return func(o *options) error {
+		o.packetTrace = enabled
 		return nil
 	}
 }
@@ -573,5 +596,9 @@ func applyOptions(opts []Option, o *options, isServer bool) error {
 	if o.logger == nil {
 		o.logger = defaultLogger()
 	}
+	if o.logLevel < LogLevelDebug || o.logLevel > LogLevelError {
+		return fmt.Errorf("%w: logLevel 越界", ErrInvalidArgument)
+	}
+	o.logger = levelFilterLogger{next: o.logger, min: o.logLevel}
 	return nil
 }

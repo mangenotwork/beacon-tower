@@ -2,7 +2,7 @@
 
 **基于 UDP 的应用层网络传输协议库**：为 C/S（Client/Server）架构提供认证加密、确认重传、消息分片重组、断线补发、积压持久化与可嵌入的生命周期管理。
 
-> 当前实现为 `udp/` 子模块的 **v0.1.0「可信」重构**（对应 [PLAN.md](./PLAN.md) 迭代 1，修复 C1–C15；原计划 v0.2 的 REL-05/REL-06「线格式 v2 + 消息分片重组」，以及 §4.3 易用性与 API 的 DX-02/03/06/07、§4.4 性能与容量 PERF-01~05 均已并入本次交付）。线格式与 v0.0.3 **不兼容**，双端必须同时升级。
+> 当前实现为 `udp/` 子模块的 **v0.1.0「可信」重构**（对应 [PLAN.md](./PLAN.md) 迭代 1，修复 C1–C15；原计划 v0.2 的 REL-05/REL-06「线格式 v2 + 消息分片重组」，以及 §4.3 易用性与 API 的 DX-02/03/06/07、§4.4 性能与容量 PERF-01~05、§4.5 可观测性 OBS-01~04 均已并入本次交付）。线格式与 v0.0.3 **不兼容**，双端必须同时升级。
 > Go 1.19+，**零第三方依赖**（仅标准库）。TCP 尚未实现。
 
 ## 特性
@@ -18,8 +18,8 @@
 - **实例隔离** — 没有任何包级全局状态（旧版的 `signMap` / `backlog` / `GetDataMap` / `NoticeDataMap` 均已移除）；同进程可跑多个 `Servers` / `Client` 实例。
 - **访问控制与抗滥用** — 默认凭据（内置 `connectCode` + `defaultSecret`）在构造时直接返回 `ErrInsecureDefaults`，必须显式配置凭据（仅开发/测试可 `WithInsecureDefaults(true)` 放行）；服务端可选每 IP 令牌桶限速、握手应答超请求 4 倍即丢弃防放大；IP（精确 IP/CIDR v4/v6）与客户端名称黑白名单，deny 优先。
 - **密钥轮换** — 服务端 `RotateSecret(newSecret, grace)` 在宽限期内兼容旧密钥、已建立会话不受影响；`RotateConnectCode(code)` 换连接码；客户端 `RotateSecret(newSecret)` 立即用新密钥重新握手。
-- **可观测** — 可注入 `Logger`（默认 stderr，可静默/分级）；`Stats()` 暴露收发包、丢弃、解包错误、认证失败、重放、限速丢弃计数；`OnLineTable()` 返回 `name@addr` 在线快照。
-- **可配置** — 函数式 `Option`，心跳、超时、重试、`maxDatagram`、单条消息上限 `maxMessage`、重组超时/并发组数、积压上限/目录/批量、重连退避、ID 节点号，以及凭据、ACL、限速等安全项均可配；默认值见 [udp/config.go](./udp/config.go)。
+- **可观测（§4.5 OBS-01~04）** — 可注入 `Logger`（默认 stderr；`WithLogLevel` 分级、`WithPacketTrace` 输出脱敏数据报轨迹、实现 `StructuredLogger` 时字段化输出）；`Stats()` 暴露收发包/字节、丢弃、解包错误、认证失败、重放、限速、未知指令、重传、Get/Notice 结果、积压长度、在线数与 RTT 近似分位；`OnEvent` 事件 Hook 覆盖连接/断开/认证失败/丢弃/积压溢出/handler 错误；`Stats().PrometheusText(prefix)` 导出 Prometheus 文本（零第三方依赖）；`OnLineTable()` 返回 `name@addr` 在线快照。
+- **可配置** — 函数式 `Option`，心跳、超时、重试、`maxDatagram`、单条消息上限 `maxMessage`、重组超时/并发组数、积压上限/目录/批量、重连退避、ID 节点号、日志级别与数据报轨迹，以及凭据、ACL、限速等安全项均可配；默认值见 [udp/config.go](./udp/config.go)。
 - **性能与容量（§4.4 PERF-01~05）** — 本机实测单客户端 Put **42,075 put/s（0 lost）**（目标 ≥20k）、Get 完整往返 **75,551 ns/op**、Ping RTT **65,511 ns/op**、64 条积压批量落盘约 **244 µs**（`BenchmarkBacklogFlush64`，关闭 fsync）；收包用固定 worker + 有界队列，队列满默认丢弃（可配 `QueueFullBlock` 强背压、不丢包）；`Notice`/`NoticeAll` 用 8 个 worker 限并发扇出；解压路径复用 `flate.Reader`（`DecodePayload` 每条约 2.6KB 分配）；benchmark 套件与 `benchgate` 回归门禁已接入 CI（详见「性能与基准」）。
 - **轻量** — 固定 30 字节明文头 + AEAD 负载，单数据报默认 ≤ 1200 字节（避免 IP 分片）；大消息自动分片，无需业务层拆分；编解码只依赖标准库（`encoding/json`、`compress/zlib`、`crypto/*`）。
 
@@ -175,7 +175,7 @@ func main() {
 
 1. 先启动服务端，再启动客户端；两端 `connectCode` 与 `secret` 必须完全一致且显式配置（`secret` ≥ 16 字节；使用内置默认凭据时两端都会在构造阶段返回 `ErrInsecureDefaults`），否则握手静默失败（双方只会累积认证失败计数，不会回错误包）。
 2. `Client.Start()` 会**立即**发起首次 `Connect`（不再等待第一个心跳周期）；若服务端未就绪或凭据不一致，客户端会按退避持续重试，期间 `Get` 返回 `ErrNotConnected` 属正常。
-3. `_examples/` 已重写为**单个 module**：`_examples/go.mod`（`require github.com/mangenotwork/beacon-tower/udp v0.0.0` + `replace github.com/mangenotwork/beacon-tower/udp => ../udp`），目录为 `basic/server|client`、`notice/server|client`、`security/server|client`、`embed`。运行方式：`cd _examples && go run ./basic/server`（客户端另开终端执行 `go run ./basic/client`），其余示例同理；`embed` 在同一进程内同时跑服务端与客户端并演示 `Set`/`GetFromClient`。CI 在 Linux stable 上对 `_examples` 执行 `go build ./... && go vet ./...`，gofmt 门禁也包含 `_examples`。
+3. `_examples/` 已重写为**单个 module**：`_examples/go.mod`（`require github.com/mangenotwork/beacon-tower/udp v0.0.0` + `replace github.com/mangenotwork/beacon-tower/udp => ../udp`），目录为 `basic/server|client`、`notice/server|client`、`security/server|client`、`embed`、`metrics`。运行方式：`cd _examples && go run ./basic/server`（客户端另开终端执行 `go run ./basic/client`），其余示例同理；`embed` 在同一进程内同时跑服务端与客户端并演示 `Set`/`GetFromClient`，`metrics` 把 `Stats().PrometheusText` 挂到 `/metrics` 并用 `OnEvent` 记录事件。CI 在 Linux stable 上对 `_examples` 执行 `go build ./... && go vet ./...`，gofmt 门禁也包含 `_examples`。
 4. handler 的错误语义（DX-03）：服务端 `PutHandleFunc` 的 handler 返回非 nil `error`（或 panic）时回 `StatusHandlerError`，客户端把该消息移出积压不再重试，并通过 `PutResult` 回调给出 `Err=*RemoteError`；`Get` handler 返回非 0 业务码时调用方仍会拿到应答数据，同时 `Get` 返回 `*RemoteError`（`errors.As` 可取 `HandlerCode`）。
 
 ### 示例（`_examples/`）
@@ -188,8 +188,9 @@ func main() {
 | notice | `go run ./notice/server` / `go run ./notice/client` | S → C 通知与逐节点 ACK（`NoticeAll` + `NoticeRetry`） |
 | security | `go run ./security/server` / `go run ./security/client` | 显式凭据、IP 白名单、每 IP 限速、`WithServerName` 身份校验 |
 | embed | `go run ./embed` | 单进程同时跑服务端与客户端，演示生命周期与 `Set`/`GetFromClient` |
+| metrics | `go run ./metrics` | 可观测性示例（OBS-02/04）：`Stats().PrometheusText` 挂到 `http://127.0.0.1:9090/metrics`、`OnEvent` 事件 Hook，并用周期 Put/Get/Ping 产生指标 |
 
-源码入口：[_examples/basic/server/main.go](./_examples/basic/server/main.go)、[_examples/basic/client/main.go](./_examples/basic/client/main.go)、[_examples/notice/server/main.go](./_examples/notice/server/main.go)、[_examples/notice/client/main.go](./_examples/notice/client/main.go)、[_examples/security/server/main.go](./_examples/security/server/main.go)、[_examples/security/client/main.go](./_examples/security/client/main.go)、[_examples/embed/main.go](./_examples/embed/main.go)；module 定义见 [_examples/go.mod](./_examples/go.mod)。CI 在 Linux stable 上对 `_examples` 执行 `go build ./... && go vet ./...`（gofmt 门禁含该目录）。
+源码入口：[_examples/basic/server/main.go](./_examples/basic/server/main.go)、[_examples/basic/client/main.go](./_examples/basic/client/main.go)、[_examples/notice/server/main.go](./_examples/notice/server/main.go)、[_examples/notice/client/main.go](./_examples/notice/client/main.go)、[_examples/security/server/main.go](./_examples/security/server/main.go)、[_examples/security/client/main.go](./_examples/security/client/main.go)、[_examples/embed/main.go](./_examples/embed/main.go)、[_examples/metrics/main.go](./_examples/metrics/main.go)；module 定义见 [_examples/go.mod](./_examples/go.mod)。CI 在 Linux stable 上对 `_examples` 执行 `go build ./... && go vet ./...`（gofmt 门禁含该目录）。
 
 ---
 
@@ -541,7 +542,8 @@ cd .. && go run ./benchgate udp/bench-prev.txt udp/bench-new.txt 25 1000
 | `Notice(name, label string, data []byte, retry *NoticeRetry) (NoticeResult, error)` | `name` 为空等价于 `"client"` |
 | `NoticeAll(label string, data []byte, retry *NoticeRetry) (NoticeResult, error)` | 面向所有在线节点 |
 | `OnLineTable() map[string]*ClientConnInfo` | 键为 `name@addr` 的只读快照（仅在线节点；`Online` 恒为 true，`DiscardTime` 当前未填充） |
-| `Stats() Stats` | 实例统计快照 |
+| `OnEvent(fn func(Event))` / `ClearEventHook()` | 注册/注销事件 Hook（OBS-02）：单观察者，重复注册覆盖旧回调，`nil` 等价注销；回调同步执行且 panic 被 recover，不能阻塞（见「事件 Hook」） |
+| `Stats() Stats` | 实例统计快照（OBS-01）：除各类计数外含 `OnlineClients`、`BacklogLength`、`RTT` 近似分位；`Stats().PrometheusText(prefix)` 可直接导出 Prometheus 文本（OBS-04） |
 | `LocalAddr() net.Addr` | 实际监听地址 |
 | `GetServersName() string` | 服务端名称（默认 `"servers"`） |
 | `RotateSecret(secret string, grace time.Duration) error` | 轮换预共享密钥；旧密钥在 `grace` 内仍可握手，`grace<=0` 立即停用；已建立会话不受影响 |
@@ -569,7 +571,8 @@ cd .. && go run ./benchgate udp/bench-prev.txt udp/bench-new.txt 25 1000
 | `PutResultHandleFunc(fn ClientPutResultFunc) error` | 注册 Put 结果回调（DX-03）：`ClientPutResultFunc = func(c *Client, result PutResult)`；收到 ACK 时触发（成功也触发）；重复注册返回 `ErrHandlerExists` |
 | `ClearPutResultHandleFunc()` | 注销 Put 结果回调（无返回值） |
 | `Connected() bool` | 会话是否已建立 |
-| `Stats() Stats` | 客户端统计快照 |
+| `OnEvent(fn func(Event))` / `ClearEventHook()` | 注册/注销事件 Hook（OBS-02）：单观察者覆盖注册、同步执行且 recover，不能阻塞（见「事件 Hook」） |
+| `Stats() Stats` | 客户端统计快照（OBS-01）：含 `BacklogLength`、`OnlineClients`（0/1）、`RTT` 近似分位等；`Stats().PrometheusText(prefix)` 可导出 Prometheus 文本（OBS-04） |
 | `LocalAddr() net.Addr` | 本地 socket 地址（`Start` 前为 nil） |
 | `GetName() string` | 客户端名称（默认 `"client"`） |
 | `RotateSecret(secret string) error` | 换用新 PSK 并立即重新握手；未确认消息保留在积压中，`secret` ≥ 16 字节 |
@@ -588,8 +591,13 @@ cd .. && go run ./benchgate udp/bench-prev.txt udp/bench-new.txt 25 1000
 | `RemoteError` | `Status StatusCode`、`HandlerCode int`；`Error()` 给出脱敏描述；`Unwrap()` 指向 `ErrRemoteError`，故 `errors.Is(err, ErrRemoteError)` 恒成立，`errors.As(err, &re)` 可取两个字段 |
 | `PutResult` | `Label string`、`MsgID int64`、`Status StatusCode`、`Err error`（`StatusHandlerError`/`StatusBadRequest` 时给出 `*RemoteError`） |
 | `ClientPutResultFunc` | `func(c *Client, result PutResult)`；在收包 worker 中调用，**不能阻塞** |
-| `Stats` | `PacketsReceived`、`PacketsSent`、`PacketsDropped`、`PacketErrors`、`AuthFailures`、`Replays`、`RateLimited`（均为 `uint64`） |
-| `Logger` | `Debugf/Infof/Warnf/Errorf`；默认 stderr；`NewTextLogger(w)`（info+）、`NewDebugLogger(w)`（debug+）、`NopLogger()` |
+| `Stats` | 计数（`uint64`）：`PacketsReceived`、`PacketsSent`、`PacketsDropped`、`BytesReceived`、`BytesSent`、`PacketErrors`、`AuthFailures`、`Replays`、`RateLimited`、`UnknownCommands`、`Retransmissions`、`GetRequests`、`GetSuccesses`、`GetTimeouts`、`NoticeSent`、`NoticeAcked`、`NoticeFailed`；快照值：`BacklogLength int`、`OnlineClients int`、`RTT RTTStats`；方法 `PrometheusText(prefix string) string`（OBS-04） |
+| `RTTStats` | `Count uint64`、`P50`/`P95`/`P99`/`Avg`/`Max time.Duration`；指数桶近似（OBS-01） |
+| `EventType` | `uint8`：`EventConnect`(0)、`EventDisconnect`(1)、`EventAuthFailure`(2)、`EventDrop`(3)、`EventBacklogOverflow`(4)、`EventHandlerError`(5)；`String()` 返回 `connect`/`disconnect`/`auth_failure`/`drop`/`backlog_overflow`/`handler_error`（未知值 `unknown`） |
+| `Event` | `Type EventType`、`Name string`、`Addr string`、`Reason string`、`At time.Time`（触发时刻，由库填充）；`String()` 输出 `type name="..." addr="..." reason="..."` |
+| `LogLevel` | `int`（值越小越详细）：`LogLevelDebug`(0)、`LogLevelInfo`(1)、`LogLevelWarn`(2)、`LogLevelError`(3)；`String()` 返回 `debug`/`info`/`warn`/`error`（越界值 `log`） |
+| `StructuredLogger` | 可选扩展接口 `LogStructured(level string, msg string, fields map[string]string)`；实现它的 `Logger` 会以字段输出事件/配置/轨迹，否则退化为 `msg key=value ...` 文本 |
+| `Logger` | `Debugf/Infof/Warnf/Errorf`；默认 stderr（info 级）；`NewTextLogger(w)`（info+）、`NewDebugLogger(w)`（debug+）、`NewTextLoggerLevel(w, level)`、`NopLogger()` |
 
 ### 错误哨兵
 
@@ -636,7 +644,9 @@ cd .. && go run ./benchgate udp/bench-prev.txt udp/bench-new.txt 25 1000
 | `WithNameDenyList(list)` | 服务端 | 空 | 客户端名称黑名单（精确匹配，优先于 allow） |
 | `WithRateLimit(perSecond, burst)` | 服务端 | 关闭（`perSecond=0`） | 每 IP 令牌桶；启用时 `perSecond>0` 且 `burst>=1`，负值返回 `ErrInvalidArgument`；超出丢弃并计入 `Stats().RateLimited` |
 | `WithRateLimitIdleTTL(d)` | 服务端 | `5m` | 限速桶空闲回收阈值，必须 > 0 |
-| `WithLogger(l)` | 两端 | stderr 文本日志（info 级） | 传 `NopLogger()` 静默；可自定义实现 |
+| `WithLogger(l)` | 两端 | stderr 文本日志（info 级） | 传 `NopLogger()` 静默；可自定义实现；实现 `StructuredLogger` 时事件/配置/轨迹以字段输出 |
+| `WithLogLevel(level)` | 两端 | `LogLevelInfo` | OBS-03：日志最低级别（`LogLevelDebug`/`LogLevelInfo`/`LogLevelWarn`/`LogLevelError`）；越界返回 `ErrInvalidArgument`；对 `WithLogger` 注入的 Logger 也过滤（`Errorf` 始终下发） |
+| `WithPacketTrace(enabled)` | 两端 | `false` | OBS-03：在 debug 级别输出每个数据报的脱敏轨迹（`side/cmd/name/msg_id/frag/counter/bytes`，rx 另含 `bootstrap`）；不含凭据；需日志级别允许 debug 才可见 |
 | `WithMaxDatagram(n)` | 两端 | `1200` | 取值范围 `[256, 9000]`；含 30 B 头与 16 B tag（bootstrap 包另加 8 B 盐）；决定单分片明文上限 `n − 46` |
 | `WithMaxMessage(n)` | 两端 | `65536`（64 KiB） | 单条消息（编码后）上限，取值范围 `[1024, 1048576]`（1 KiB–1 MiB）；超出返回 `ErrMessageTooLarge` |
 | `WithReassemblyTimeout(d)` | 两端 | `5s` | 未凑齐的分片组超过该时长即回收；必须 > 0 |
@@ -665,21 +675,74 @@ cd .. && go run ./benchgate udp/bench-prev.txt udp/bench-new.txt 25 1000
 
 ## 观测与排障
 
-### 日志
+### 日志（OBS-03）
 
-- 默认输出到 stderr，格式 `时间 [级别] 消息`；`NewTextLogger(w)` 输出 info 及以上，`NewDebugLogger(w)` 额外输出 debug（含握手、超时、ACL 拒绝、防放大丢弃、下发失败等细节），`NopLogger()` 全部丢弃。
-- 成功握手、重连、关闭、积压落盘失败、密钥/连接码轮换（只提示「已轮换、不打印内容」）等有明确日志。启动日志仅在**显式允许并使用默认凭据**时打印一条「使用默认连接码/密钥（已显式允许，不安全）」告警。**不会**输出 `connectCode` / `secret` / `client_nonce` / 密钥 / 盐。
+- **级别**：`LogLevelDebug`(0) → `LogLevelInfo`(1) → `LogLevelWarn`(2) → `LogLevelError`(3)，数值越小越详细；默认 `LogLevelInfo`，用 `WithLogLevel(level)` 调整。该级别对 `WithLogger` 注入的自定义 `Logger` 同样生效（内部用 `levelFilterLogger` 过滤 `Debugf`/`Infof`/`Warnf`，`Errorf` 始终下发），越界值使构造返回 `ErrInvalidArgument`。
+- **内置实现**：`NewTextLogger(w)`（info+）、`NewDebugLogger(w)`（debug+）、`NewTextLoggerLevel(w, level)`（任意最低级别）、`NopLogger()`（全部丢弃）；默认 stderr 文本格式 `2006-01-02T15:04:05.000Z07:00 [级别] 消息`。
+- **启动「生效配置」结构化日志**：`Servers.Start()` / `Client.Start()` 各输出一条（消息为「服务端生效配置」/「客户端生效配置」），字段来自 `redactedConfigSummary`：`role`、`name`、`workers`、`queue`、`queueFull`、`maxDatagram`、`maxMessage`、`chunk`、`compression`、`heartbeat`、`getTimeout`、`reassemblyTimeout`、`maxAssemblies`；服务端另有 `onlineTimeout`、`scanInterval`、`rateLimit`、`rateBurst`、`acl`、`nameACL`，客户端另有 `drainInterval`、`backlogDir`（只输出是否配置）、`backlogMemMax`、`backlogBatch`、`backlogFsync`、`reconnect`；末尾为 `logLevel` / `packetTrace`。摘要**不含** `connectCode` / `secret` / `client_nonce` / 密钥 / 盐。
+- **数据报轨迹（`WithPacketTrace(true)`，默认 `false`）**：仅当日志级别允许 debug 时，对每个收/发数据报输出 `packet rx` / `packet tx`，字段为 `side`（server/client）、`cmd`、`name`、`msg_id`、`frag`（`index/total`）、`counter`、`bytes`（rx 另含 `bootstrap`）；轨迹不含凭据与负载内容。级别为 Info/Warn/Error 时不输出。
+- **结构化输出**：若注入的 `Logger` 实现了 `StructuredLogger`（`LogStructured(level, msg, fields map[string]string)`），事件/配置/轨迹会以字段形式输出；否则退化为 `msg key=value ...` 文本（字段按 key 字典序），内置 `textLogger` 已实现该接口。
+- **脱敏**：成功握手/重连/关闭、积压落盘失败、密钥与连接码轮换（只提示「已轮换」）、ACL/限速丢弃等均有日志；显式允许默认凭据时额外打印一条「使用默认连接码/密钥（已显式允许，不安全）」告警。**不会**输出 `connectCode` / `secret` / `client_nonce` / 密钥 / 盐。
 
-### Stats
+### 事件 Hook（OBS-02）
 
-| 字段 | 含义 |
-| --- | --- |
-| `PacketsReceived` / `PacketsSent` | 收到/发出的 UDP 数据报数 |
-| `PacketsDropped` | 收包队列满且策略为 `QueueFullDrop`（默认）时丢弃的数据报数（`QueueFullBlock` 不丢包、不在此计数），以及 Get/Ping 应答 channel 满导致的丢弃 |
-| `PacketErrors` | 解包/业务分发中的格式或逻辑错误 |
-| `AuthFailures` | AEAD 校验失败、会话不存在、连接码/名称不匹配、IP/名称被 ACL 拒绝、nonce 回显校验失败 |
-| `Replays` | 被 64 位重放窗口拒绝的重复/过旧 `counter` |
-| `RateLimited` | 服务端每 IP 限速丢弃的数据报数（仅在启用 `WithRateLimit` 时增长；限速在解密前生效） |
+- `Servers.OnEvent(fn func(Event))` / `Client.OnEvent(fn func(Event))` 注册**单观察者**回调；重复注册会**覆盖**旧回调（`OnEvent(nil)` 等价注销）；`ClearEventHook()` 注销当前回调。
+- 回调在实例内部 goroutine（收包 worker / 时间轮 / 心跳与补发循环）中**同步执行**：库不做事件缓冲或历史回放，进程退出即丢；回调**不能阻塞**或做耗时操作，应尽快返回或转投自己的队列。回调 panic 会被 `recover`（该事件静默丢弃，不影响收发循环）。
+- `Event{Type EventType; Name, Addr, Reason string; At time.Time}`，`At` 由库在分发时填为触发时刻；`EventType.String()` 返回 `connect` / `disconnect` / `auth_failure` / `drop` / `backlog_overflow` / `handler_error`（未知值 `unknown`）。
+- 触发点：
+
+| `EventType` | String | 触发点 |
+| --- | --- | --- |
+| `EventConnect` | `connect` | 服务端 `handleConnect` 会话登记成功后；客户端 `handleConnectReply` 通过 nonce 回显与可选 `WithServerName` 校验并建立会话后（仅首次连接） |
+| `EventDisconnect` | `disconnect` | 服务端 `scanLoop` 中会话超过 `onlineTimeout` 被剔除（`Reason="online timeout"`）；客户端 `markDisconnected`（心跳/读写失败、Get/Ping 发送失败、补发写入失败、Put 应答 `auth_fail` 等，且仅从「已连接」迁移时触发） |
+| `EventAuthFailure` | `auth_failure` | 服务端：IP ACL 拒绝、无会话、AEAD 校验失败、包头 `name` 不匹配、bootstrap 解密失败、连接码不匹配、客户端名称 ACL 拒绝；客户端：bootstrap/AEAD 失败、无会话、握手 nonce 回显不符、`WithServerName` 名称不符 |
+| `EventDrop` | `drop` | 收包队列满（`QueueFullDrop`）、每 IP 限速丢弃、坏包头、bootstrap 指令不符、握手防放大丢弃、未知指令、未注册 put/get label、客户端收到被拒 Put（如 `StatusBadRequest`） |
+| `EventBacklogOverflow` | `backlog_overflow` | 客户端积压写入失败（纯内存模式已满、落盘失败等），`Reason` 为错误文本 |
+| `EventHandlerError` | `handler_error` | 服务端 Put handler 返回 `error` 或 panic、服务端 Get handler panic；客户端自身 Get handler panic、或收到 `handler_error` 应答（`PutResult` 路径） |
+
+> 服务端 Get handler panic 会触发 `EventHandlerError` 并回 `bad_request`；同一地址重连覆盖旧会话会产生一次 `EventDisconnect`（reason=`replaced by new session`）。
+
+### Stats（OBS-01）
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `PacketsReceived` / `PacketsSent` | `uint64` | 收到/发出的 UDP 数据报数（含 bootstrap 包） |
+| `BytesReceived` / `BytesSent` | `uint64` | 收到/发出的 UDP 字节数（按数据报长度计，含 30 B 头、16 B tag 与盐） |
+| `PacketsDropped` | `uint64` | 收包队列满且策略为 `QueueFullDrop`（默认）时丢弃的数据报数（`QueueFullBlock` 不丢包、不在此计数）；Get/Ping 应答 channel 满导致的丢弃；服务端收到未注册 label 的 Put/Get 请求时的丢弃 |
+| `PacketErrors` | `uint64` | 解包/业务分发中的格式或逻辑错误（坏包头、分片重组失败、编码/应答失败、handler panic 等） |
+| `AuthFailures` | `uint64` | AEAD 校验失败、会话不存在、连接码/名称不匹配、IP/名称被 ACL 拒绝、nonce 回显校验失败等认证/准入失败 |
+| `Replays` | `uint64` | 被 64 位重放窗口拒绝的重复/过旧 `counter` |
+| `RateLimited` | `uint64` | 服务端每 IP 限速丢弃的数据报数（仅在启用 `WithRateLimit` 时增长；限速在解密前生效） |
+| `UnknownCommands` | `uint64` | 未知指令丢弃数（仅在服务端增长） |
+| `Retransmissions` | `uint64` | 在线重传次数：同一积压项第二次及以后的重发（仅在客户端增长） |
+| `GetRequests` | `uint64` | Get 请求数：客户端统计「发起 + 收到」，服务端统计「主动发起 + 收到客户端的 Get」 |
+| `GetSuccesses` / `GetTimeouts` | `uint64` | 收到 `StatusOK` + `handler_code=0` 的成功应答数 / 等待应答超时数 |
+| `NoticeSent` | `uint64` | 服务端 Notice 实际写出目标次数（含重试轮次，仅在服务端增长） |
+| `NoticeAcked` | `uint64` | 服务端收到 Notice ACK 的目标次数（仅在服务端增长） |
+| `NoticeFailed` | `uint64` | 重试上限后仍失败的目标数（仅在服务端增长） |
+| `BacklogLength` | `int` | 客户端当前**内存**积压条数（不含已 flush 到磁盘的条目）；服务端恒为 0 |
+| `OnlineClients` | `int` | 服务端在线会话数（按 `name@addr` 计）；客户端已连接为 1、否则为 0 |
+| `RTT` | `RTTStats` | RTT 近似统计（见下）；采样点为客户端 `Ping`/成功 `Get` 与服务端主动成功 `Get` |
+
+`RTTStats{Count, P50, P95, P99, Avg, Max}`：`Count` 为样本数，`P50/P95/P99/Avg/Max` 为 `time.Duration`。分位由**指数桶近似**（桶边界 `1/2/5/10/20/50/100/200/500 ms`、`1/2/5 s` 加溢出桶）取「累计占比达标的最小桶上界」，是保守近似值；依赖单调时钟，时钟粒度粗或超低延迟（本机 loopback 常见）时可能全为 `0`，用于排障量级而非精确 SLA（见「已知限制」）。
+
+### 指标导出（OBS-04）
+
+`Stats().PrometheusText(prefix string) string` 把当前 `Stats` 快照渲染为 Prometheus 文本格式（`# HELP` / `# TYPE` + 样本行），**零第三方依赖**，可直接挂到 HTTP `/metrics` 或交给采集器。
+
+- `prefix` 为空默认 `beacon_tower`；仅 `[A-Za-z0-9_-]` 保留，其余字符替换为 `_`。建议只用字母/数字/下划线——`-` 不是 Prometheus 合法指标名字符，部分采集端会拒绝。
+- 指标清单（`{prefix}` 为上述前缀）：counter 为 `packets_received_total`、`packets_sent_total`、`packets_dropped_total`、`bytes_received_total`、`bytes_sent_total`、`packet_errors_total`、`auth_failures_total`、`replays_total`、`rate_limited_total`、`unknown_commands_total`、`retransmissions_total`、`get_requests_total`、`get_successes_total`、`get_timeouts_total`、`notice_sent_total`、`notice_acked_total`、`notice_failed_total`、`rtt_samples_total`；gauge 为 `backlog_length`、`online_clients`，以及纳秒 RTT 分位 `rtt_p50_nanoseconds` / `rtt_p95_nanoseconds` / `rtt_p99_nanoseconds` / `rtt_avg_nanoseconds` / `rtt_max_nanoseconds`（仅 `RTT.Count > 0` 时输出）。
+- HTTP 挂载示例（`s` 为 `*udp.Servers`，客户端同理用 `c.Stats()`；需 import `fmt`、`net/http`）：
+
+```go
+mux := http.NewServeMux()
+mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	_, _ = fmt.Fprint(w, s.Stats().PrometheusText("beacon_tower"))
+})
+```
+
+- 完整可运行示例见 [_examples/metrics/main.go](./_examples/metrics/main.go)：`cd _examples && go run ./metrics`，然后 `curl -s http://127.0.0.1:9090/metrics`；该示例同时演示 `OnEvent` 与周期 Put/Get/Ping 生成指标。
 
 ### 在线表
 
@@ -706,6 +769,10 @@ cd .. && go run ./benchgate udp/bench-prev.txt udp/bench-new.txt 25 1000
 | `RateLimited` 增长且部分客户端握手失败 | 触发每 IP 限速（默认关闭） | 确认 `WithRateLimit(perSecond, burst)` 与来源 IP；限速丢弃不回错误包，令牌回补后自动恢复；NAT 后多客户端共享同一 IP 桶 |
 | 客户端日志告警「nonce 校验失败」 | 收到伪造/重放的连接应答，或 `WithServerName` 与服务端名称不符 | 检查网络中间人；确认客户端 `WithServerName` 与服务端 `WithName` 一致 |
 | 进程退出后积压丢失 | 未调用 `Stop()`（SIGKILL 无法捕获） | 宿主程序监听退出信号并调用 `Stop()`；或依赖服务端去重保证重放不重复执行 |
+| `Stats().RTT.Count` 为 0 或分位全为 0 | 尚无 RTT 采样（只有客户端 `Ping`/成功 `Get`、服务端主动成功 `Get` 才记录），或延迟低于计时粒度落入 0 桶 | 多调几次 `Ping`/`Get` 制造样本；`Ping` 返回 `0` 只表示「快于时钟粒度」；RTT 为指数桶近似，仅用于量级排障 |
+| `/metrics` 缺少 `rtt_*` 指标 | 无 RTT 样本时按设计不输出分位 gauge；也可能 prefix 含非法字符被替换 | 先产生 `Ping`/`Get` 样本；前缀只用字母/数字/下划线；用 `Stats().RTT.Count` 确认样本数 |
+| `OnEvent` 收不到事件 | 重复 `OnEvent` 覆盖了旧回调、已 `ClearEventHook()`、该事件类型未触发，或回调 panic 被 recover | 核对「事件 Hook」触发点表；每个实例只保留一个回调；panic 不向调用方传播 |
+| 日志看不到 debug 细节或 `packet rx/tx` 轨迹 | `WithLogLevel` 高于 Debug、注入 Logger 自身最低级别更高，或未开 `WithPacketTrace` | 设 `WithLogLevel(LogLevelDebug)`/`NewDebugLogger` 并 `WithPacketTrace(true)`；确认注入实现自身未丢弃 debug |
 
 ---
 
@@ -723,10 +790,10 @@ cd .. && go run ./benchgate udp/bench-prev.txt udp/bench-new.txt 25 1000
 10. **积压文件名由客户端名称决定**（`name.udb`）：同一目录下多个同名客户端会共用同一文件，请让同名客户端使用不同目录或不同名称。
 11. **handler 非 0 业务码由业务约定**：`Get` 处理器（`ServersGetFunc`/`ClientGetFunc`）首返回值约定 `0`=成功（`HandlerOK`）；非 0 时线格式状态仍是 `StatusOK`，调用方拿到数据的同时收到 `*RemoteError{Status: StatusOK, HandlerCode: 码}`。预定义 `HandlerBadRequest=1`/`HandlerNotFound=2` 只是建议值，业务可自定义；服务端不会因非 0 主动判定失败。
 12. **`PutResult` 回调在收包 worker 中执行，不能阻塞**：回调里做耗时操作会拖慢该实例的收包/ACK 处理，应尽快返回或转投自己的队列。同一条 Put 的结果回调**至多一次**（重复 ACK/分片重传的补 ACK 会被去重）；成功与被拒（`StatusBadRequest`/`StatusHandlerError`）都会触发，`StatusAuthFail` 走重连且不触发。回调 panic 会被 recover 并计入 `PacketErrors`。
-13. **Ping RTT 依赖 Go 单调时钟**：`Ping` 用 `time.Since` 计算往返时延，时钟粒度粗或本机超低延迟时可能返回 `0`（见 [udp/dx_test.go](./udp/dx_test.go) 用例日志），只适合判断链路量级，不要当作精确基准。
+13. **RTT 依赖 Go 单调时钟且为桶近似**：`Ping` 用 `time.Since` 计算往返时延；`Stats().RTT` 由指数桶（`1/2/5/10/20/50/100/200/500 ms`、`1/2/5 s` 加溢出桶）近似，分位取「累计占比达标的最小桶上界」（保守近似值）。时钟粒度粗或本机超低延迟时可能返回 `0`（见 [udp/dx_test.go](./udp/dx_test.go) 用例日志）；采样点只有客户端 `Ping`/成功 `Get` 与服务端主动成功 `Get`，只适合判断链路量级，不要当作精确基准或 SLA。
 14. **`Notice`/`NoticeAll` 尚未 `Context` 化**：它们是同步调用、用 `*NoticeRetry` 控制重试，无法用 `ctx` 提前取消；本次 `Context` 化覆盖 `Put`/`Get`/`Ping`、`Wait`/`Stop` 以及服务端 `Get`/`GetAtIP`/`GetFromClient`。
 15. **TCP 未实现**：[tcp/](./tcp) 目前仅有版本文件，README 不再承诺「规划中」的 TCP 能力，是否保留目录待 v0.4 决策。
-16. **未实现的能力**（PLAN 中列出的后续版本项）：顺序语义、事件 Hook、Prometheus/expvar 指标示例等。
+16. **未实现的能力**（PLAN 中列出的后续版本项）：顺序语义、expvar 指标导出等；事件 Hook 与 Prometheus 文本导出已在 §4.5（OBS-02/OBS-04）交付。
 17. **限速默认关闭且按 IP 粒度**：不配置 `WithRateLimit` 时不限速；启用后每个来源 IP 一个令牌桶，**没有**按客户端名称的独立限速；NAT/代理后多个客户端共享同一个桶可能互相影响。桶空闲回收默认 `5m`，key 表硬上限 4096（按最久未访问淘汰）。
 18. **ACL 是静态配置**：IP/名称黑白名单只在 `NewServers` 构造时解析，运行期不能增删条目（修改需重建实例）；非法条目令构造失败；名称是精确匹配，不支持通配/前缀。
 19. **密钥轮换需双端配合**：`Servers.RotateSecret` 的旧密钥只在 `grace` 内可用于握手，grace 过后旧客户端无法再握手（只能改配置重连）；已建立会话不受轮换影响，按 `onlineTimeout` 自然过期。`Client.RotateSecret` 会立即断线重连，期间 `Get` 返回 `ErrNotConnected`、`Put` 仍先入积压并重连后补发。
@@ -734,6 +801,9 @@ cd .. && go run ./benchgate udp/bench-prev.txt udp/bench-new.txt 25 1000
 21. **解压仍有分配**：`DecodePayload` 每条约 **2.6KB** 分配（zlib/flate 状态已池化，输出与临时缓冲仍需分配），后续可继续优化；端到端 Put 的每操作分配为 15,943 B（见「性能与基准」）。
 22. **`QueueFullBlock` 用延迟换不丢包**：队列满时阻塞 UDP 读循环，慢 handler 会造成整个实例的队头阻塞、放大读延迟；实时性敏感场景建议保持默认 `QueueFullDrop`（丢弃并计数），只有明确不能丢包时才选 Block。
 23. **规模与基准的边界**：1,000 在线客户端的规模压测**尚未做**，现有数字只是单机/少量节点的基准；`benchgate` 门禁基于 CI 缓存基线（同一 runner 同机对比），跨机器/跨环境绝对数字不可比，首次无基线时自动跳过门禁。
+24. **事件 Hook 是同步单观察者**：`OnEvent` 重复注册会覆盖旧回调（`ClearEventHook` 注销），库不缓冲/不回放事件，回调在内部 goroutine 中同步执行，**不能阻塞**或做耗时操作；回调 panic 被 recover（事件被静默丢弃）。
+25. **Prometheus 导出是拉模式快照**：`Stats().PrometheusText(prefix)` 由一次 `Stats()` 快照生成，未实现 `Histogram`/`Summary`（RTT 只能给近似纳秒 gauge），不支持 push gateway；prefix 中非 `[A-Za-z0-9_-]` 字符会被替换为 `_`，而 `-` 不是 Prometheus 指标名合法字符（建议只用字母/数字/下划线）；`RTT.Count == 0` 时不输出 RTT 分位。
+26. **计数口径**：`PacketsReceived`/`PacketsSent` 与 `BytesReceived`/`BytesSent` 按 UDP 数据报计（字节数含 30 B 头、16 B tag、bootstrap 盐）；`PacketsDropped` 含收包队列满（`QueueFullDrop`）、Get/Ping 应答 channel 满、服务端未注册 label 的 Put/Get 丢弃；`PacketErrors` 含坏包头/分片重组失败/编码失败/handler panic 等解包与分发错误；`UnknownCommands`、`NoticeSent`/`NoticeAcked`/`NoticeFailed` 只在服务端增长，`Retransmissions`、`BacklogLength` 只在客户端有意义；`GetRequests` 在客户端统计「发起 + 接收」、在服务端统计「发起 + 接收客户端的 Get」；`OnlineClients` 服务端为会话数、客户端为 0/1。
 
 ---
 
@@ -759,7 +829,7 @@ cd .. && go run ./benchgate udp/bench-prev.txt udp/bench-new.txt 25 1000
 | 直达客户端 | 只能按 name/IP `Get`/`Notice` | `Servers.Set(ClientInfo, ...)` / `GetFromClient*`：在 Put 回调里直接回推；过期/伪造 `ClientInfo` 返回 `ErrNotFound` |
 | 状态码与业务码 | 状态码未导出；Get 的 `int` 只在错误文本中出现 | 导出 `StatusCode`（ok/auth_failed/bad_request/handler_error）、`HandlerCode`（0=成功）与 `RemoteError{Status,HandlerCode}`；`errors.Is(err, ErrRemoteError)` 与 `errors.As(err, &re)` 均可判定 |
 | RTT 探测 | 无 | `Client.Ping` / `PingTimeout` / `PingContext`；新增线指令 `ping=0x6`（空包，服务端立即回 `reply`），默认等待 `WithGetTimeout` |
-| 示例 | 旧示例为每个示例各自独立的 module（v0.0.3 API，已不可编译） | 单个 `_examples/go.mod`（`require udp v0.0.0` + `replace ../udp`）：`basic/{server,client}`、`notice/{server,client}`、`security/{server,client}`、`embed`；运行命令见「运行说明」，CI 校验 build/vet/gofmt |
+| 示例 | 旧示例为每个示例各自独立的 module（v0.0.3 API，已不可编译） | 单个 `_examples/go.mod`（`require udp v0.0.0` + `replace ../udp`）：`basic/{server,client}`、`notice/{server,client}`、`security/{server,client}`、`embed`、`metrics`；运行命令见「运行说明」，CI 校验 build/vet/gofmt |
 | `Notice` / `NoticeAll` | `Notice` 返回 `(string, error)`，`NoticeAll` 无返回值；`SetNoticeRetry(max int, timer int)` | 返回 `(NoticeResult, error)`；重试用 `WithNoticeRetry` 或 `NoticeRetry{MaxRetry, RetryInterval}`；逐目标 ACK、部分成功明细 |
 | 积压 | 包级全局 `sync.Map`；超过 10000 条自动落盘；退出落盘；启动扫描当前目录 `*.udb` | 实例级队列；**必须显式配置 `WithBacklogDir` 才会落盘**；文件固定为 `name.udb`；记录带长度与 CRC32；启动只读自己的文件 |
 | 积压相关 API | `SendBacklog()` / `BacklogLoad()` 等导出函数 | 已移除；补发自动进行（独立补发循环在线重传 + 重连/重启加载） |
@@ -768,6 +838,10 @@ cd .. && go run ./benchgate udp/bench-prev.txt udp/bench-new.txt 25 1000
 | 心跳/断线 | 心跳前把 `state` 置 0，回包丢失即停摆 5s；写失败不重连 | 显式状态机；`Start` 立即握手；连续 3 次心跳无回应或写失败即重连（指数退避可配）；默认心跳 5s、在线超时 12s |
 | 超长包 | 静默发送并被截断/丢弃 | 单分片超 `maxDatagram` 返回 `ErrPacketTooLarge`，整条消息超 `maxMessage` 返回 `ErrMessageTooLarge`，均不发送 |
 | 日志 | 包级 `udp.Info` / `udp.Error` / `SetLogFile` / `CloseLog` | 实例级 `Logger` 注入（`WithLogger`、`NewTextLogger`、`NewDebugLogger`、`NopLogger`），默认 stderr |
+| 日志级别与结构化 | 无级别区分；`NewDebugLogger` 恒定输出 debug | `WithLogLevel(LogLevel)`（默认 `LogLevelInfo`，对注入 Logger 也过滤）、`NewTextLoggerLevel(w, level)`；`StructuredLogger` 可选接口：实现后事件/配置/轨迹以字段输出；启动输出脱敏「生效配置」日志（不含 `connectCode`/`secret`） |
+| 包轨迹 | 无 | `WithPacketTrace(true)`（默认 `false`）：debug 级别输出 `packet rx`/`packet tx` 脱敏轨迹（`side/cmd/name/msg_id/frag/counter/bytes`，rx 另含 `bootstrap`），不含凭据与负载 |
+| 事件 Hook | 无 | `Servers.OnEvent`/`Client.OnEvent`（`func(Event)`，单观察者覆盖注册、同步执行且 recover）+ `ClearEventHook()`；`EventType`/`Event{Name,Addr,Reason,At}`（OBS-02） |
+| 指标导出 | 无 | `Stats().PrometheusText(prefix)` 输出 Prometheus 文本（counter/gauge + 纳秒 RTT 分位 gauge），零第三方依赖；示例 `_examples/metrics`（OBS-04） |
 | 导出面 | `PacketEncoder`、`PacketDecrypt`、`DesECBEncrypt/Decrypt`、`Sign*`、`ObjToByte`、`ByteToObj`、`ID64`、`GetDataMap`、`NoticeDataMap` 等 | 均已移除/不导出；协议细节收敛为内部实现，对外只保留本文档列出的 API |
 | 安全默认值 | 使用默认 `connectCode`/`secret` 仅打印告警，仍可启动 | 构造时返回 `ErrInsecureDefaults`（`NewServers`/`NewClient`）；开发/测试需显式 `WithInsecureDefaults(true)` |
 | `secret` 最短长度 | 8 字节 | **16 字节**（`minSecretLen`）；更短返回 `ErrInvalidSecret` |
@@ -775,13 +849,13 @@ cd .. && go run ./benchgate udp/bench-prev.txt udp/bench-new.txt 25 1000
 | 访问控制 | 无 | `WithIPAllowList`/`WithIPDenyList`（精确 IP 或 CIDR v4/v6）、`WithNameAllowList`/`WithNameDenyList`（deny 优先，allow 空 = 不限制） |
 | 限速与防放大 | 无 | `WithRateLimit(perSecond, burst)`（每 IP 令牌桶，默认关闭）、`WithRateLimitIdleTTL`（默认 5m）；握手应答超请求 4 倍丢弃 |
 | 密钥/连接码轮换 | 无 | `Servers.RotateSecret(newSecret, grace)` / `RotateConnectCode(code)`；`Client.RotateSecret(newSecret)` |
-| `Stats` | 收/发/丢弃/解包错误/认证失败/重放 | 新增 `RateLimited`（服务端每 IP 限速丢弃数） |
+| `Stats` | 收/发/丢弃/解包错误/认证失败/重放 | 新增 `RateLimited`（服务端每 IP 限速丢弃数，SEC-07）与 §4.5 OBS-01 字段：`BytesReceived`/`BytesSent`、`UnknownCommands`、`Retransmissions`、`GetRequests`/`GetSuccesses`/`GetTimeouts`、`NoticeSent`/`NoticeAcked`/`NoticeFailed`、`BacklogLength`、`OnlineClients`、`RTT`（`RTTStats{Count,P50,P95,P99,Avg,Max}`）；只增字段、不改语义，`Stats` 的快照读取方式不变 |
 | 错误哨兵 | — | 新增 `ErrInsecureDefaults`、`ErrRateLimited`（内部统计用，不对外返回） |
 | 默认通知重试 | 10 次 / 100 ms | 3 次 / 200 ms |
 | 性能/背压选项 | 无 | 新增 `WithQueueFullPolicy`（默认 `QueueFullDrop`，可选 `QueueFullBlock` 强背压）与 `WithBacklogFsync`（默认 `true`）；均为**非破坏性新增**，旧配置代码无需修改 |
 | 默认 Get 超时 | 1000 ms | 1500 ms |
 
-迁移步骤建议：① 先升级服务端并同时升级所有客户端（或灰度期间双端口并行部署两套实例）；② 把所有 `SetServersConf`/`SetClientConf` 改为 `Option`；③ 去掉对 `Run()` 阻塞与信号的依赖，改由宿主调用 `Start`/`Stop`；④ 检查所有 `Put`/`Get`/处理器注册的返回值并处理 `error`；⑤ 需要断线补发的客户端显式配置 `WithBacklogDir`，并按「客户端名称唯一 + 目录隔离」规划文件名；⑥ 更新 `connectCode` / `secret` 为真实凭据（`secret` ≥ 16 字节；不要依赖默认凭据，否则构造返回 `ErrInsecureDefaults`）；⑦ 对外网/多租户场景评估启用 `WithRateLimit` 与 IP/名称 ACL，并为 `RotateSecret` 规划轮换宽限期；⑧ 按需接入 §4.3 新 API（`Context` 版本、`Ping`、`PutResult` 回调、`Set`/`GetFromClient`、`Remove*`），并让所有 `ServersPutFunc` handler 显式返回 `nil`/`error`；⑨ 可选：按需加 `WithQueueFullPolicy`（默认 `QueueFullDrop`，强背压场景用 `QueueFullBlock`）与 `WithBacklogFsync(false)`（用崩溃时可能丢最后一批换取落盘吞吐），二者均为非破坏性新增。旧示例模块结构（每个示例各自独立 module、v0.0.3 API）已删除，参考 `_examples/` 新结构。
+迁移步骤建议：① 先升级服务端并同时升级所有客户端（或灰度期间双端口并行部署两套实例）；② 把所有 `SetServersConf`/`SetClientConf` 改为 `Option`；③ 去掉对 `Run()` 阻塞与信号的依赖，改由宿主调用 `Start`/`Stop`；④ 检查所有 `Put`/`Get`/处理器注册的返回值并处理 `error`；⑤ 需要断线补发的客户端显式配置 `WithBacklogDir`，并按「客户端名称唯一 + 目录隔离」规划文件名；⑥ 更新 `connectCode` / `secret` 为真实凭据（`secret` ≥ 16 字节；不要依赖默认凭据，否则构造返回 `ErrInsecureDefaults`）；⑦ 对外网/多租户场景评估启用 `WithRateLimit` 与 IP/名称 ACL，并为 `RotateSecret` 规划轮换宽限期；⑧ 按需接入 §4.3 新 API（`Context` 版本、`Ping`、`PutResult` 回调、`Set`/`GetFromClient`、`Remove*`），并让所有 `ServersPutFunc` handler 显式返回 `nil`/`error`；⑨ 可选：按需加 `WithQueueFullPolicy`（默认 `QueueFullDrop`，强背压场景用 `QueueFullBlock`）与 `WithBacklogFsync(false)`（用崩溃时可能丢最后一批换取落盘吞吐），二者均为非破坏性新增。⑩ 可选接入 §4.5 可观测性：`OnEvent`/`ClearEventHook` 事件 Hook、`WithLogLevel`/`WithPacketTrace`/`StructuredLogger` 日志分级与脱敏轨迹、`Stats().PrometheusText` + `_examples/metrics` 指标导出——全部为非破坏性新增（`Stats` 仅增加字段、`Logger` 接口未变、`Option` 只增不减），旧调用代码无需修改。旧示例模块结构（每个示例各自独立 module、v0.0.3 API）已删除，参考 `_examples/` 新结构。
 
 > 本版同时包含原计划 v0.2 的 REL-05/REL-06（线格式 v2 + 消息分片重组）与 §4.3 易用性与 API（DX-02/03/06/07），因此任何按旧方案（短明文头）构建的中间版本也**无法互通**：双端必须一起升级到本版，没有兼容开关。
 
@@ -794,7 +868,7 @@ cd .. && go run ./benchgate udp/bench-prev.txt udp/bench-new.txt 25 1000
 | v0.0.1 | UDP 协议基础实现、示例 |
 | v0.0.2 | 打包发布、`Put` 回调增加 `ClientInfo` |
 | v0.0.3 | 旧稳定版：明文签名头、DES-ECB、包级全局状态（本次重构的基线） |
-| **v0.1.0（当前代码）** | **「可信」重构**：AEAD 线格式 v2（30 B 包头，msgID/分片字段在包头）、会话盐握手、防重放、消息分片与重组（原计划 v0.2 的 REL-05/REL-06 提前并入）、实例隔离、`Start/Wait/Stop` 生命周期（含 `WaitContext`/`StopContext`）、错误返回、实例级积压与持久化（独立补发循环）、msgID 去重、逐目标 ACK 的 Notice、§4.2 安全加固（SEC-01~09：默认凭据拒绝、挑战-应答双向认证、每 IP 限速与握手防放大、IP/名称 ACL、密钥/连接码轮换）、§4.3 易用性与 API（DX-02/03/06/07：`Context` 化、handler 错误语义与可注销、`StatusCode`/`HandlerCode`/`RemoteError`、`PutResult` 回调、`Set`/`GetFromClient`/`Ping`、示例重写）、`Option` 配置、Logger 注入、`Stats`/在线表、§4.4 性能与容量（PERF-01~05：`WithQueueFullPolicy` 背压策略、解压 flate reader 池化、Notice 8 worker 扇出、benchmark 套件 + `benchgate` CI 回归门禁、`WithBacklogFsync` 积压 fsync 开关）。`udp/version.go` 返回 `v0.1.0` |
+| **v0.1.0（当前代码）** | **「可信」重构**：AEAD 线格式 v2（30 B 包头，msgID/分片字段在包头）、会话盐握手、防重放、消息分片与重组（原计划 v0.2 的 REL-05/REL-06 提前并入）、实例隔离、`Start/Wait/Stop` 生命周期（含 `WaitContext`/`StopContext`）、错误返回、实例级积压与持久化（独立补发循环）、msgID 去重、逐目标 ACK 的 Notice、§4.2 安全加固（SEC-01~09：默认凭据拒绝、挑战-应答双向认证、每 IP 限速与握手防放大、IP/名称 ACL、密钥/连接码轮换）、§4.3 易用性与 API（DX-02/03/06/07：`Context` 化、handler 错误语义与可注销、`StatusCode`/`HandlerCode`/`RemoteError`、`PutResult` 回调、`Set`/`GetFromClient`/`Ping`、示例重写）、`Option` 配置、Logger 注入、`Stats`/在线表、§4.4 性能与容量（PERF-01~05：`WithQueueFullPolicy` 背压策略、解压 flate reader 池化、Notice 8 worker 扇出、benchmark 套件 + `benchgate` CI 回归门禁、`WithBacklogFsync` 积压 fsync 开关）、§4.5 可观测性（OBS-01~04：`Stats` 扩展与 RTT 指数桶近似分位、`OnEvent` 事件 Hook、`WithLogLevel`/`WithPacketTrace`/`StructuredLogger` 日志分级与脱敏轨迹、`Stats().PrometheusText` Prometheus 文本导出与 `_examples/metrics`）。`udp/version.go` 返回 `v0.1.0` |
 
 > 子模块尚未打 `udp/v0.1.0` 之类的 tag（仓库现有 tag 为 `v0.0.1`–`v0.0.3`），tag 策略见 [PLAN.md](./PLAN.md) ENG-05。
 >
@@ -811,23 +885,25 @@ beacon-tower/
 ├── udp/                       # UDP 协议实现（独立 Go module）
 │   ├── config.go              # Option、默认值（含分片/重组参数）与启动期自动修正
 │   ├── errors.go              # 对外可判定的错误哨兵
-│   ├── log.go                 # Logger 接口与默认实现
-│   ├── types.go               # 公共类型：ClientInfo / ClientConnInfo / NoticeResult / RemoteError / PutResult / Stats 等
+│   ├── log.go                 # Logger 接口、LogLevel 分级、StructuredLogger 与默认实现
+│   ├── obs.go                 # OBS-01/02/03：RTT 近似分位、EventType/Event、事件分发、脱敏配置摘要、包轨迹
+│   ├── metrics.go             # OBS-04：Stats → Prometheus 文本导出（零第三方依赖）
+│   ├── types.go               # 公共类型：ClientInfo / ClientConnInfo / NoticeResult / RemoteError / PutResult / Stats / RTTStats / Event 等
 │   ├── commandCode.go         # 指令码（含 ping=0x6）、StatusCode/HandlerCode、30B 包头布局与尺寸常量
 │   ├── wire.go                # 30B 包头编解码、KDF、AES-256-GCM、重放窗口
 │   ├── protocol.go            # 消息负载编解码（JSON + zlib）与分片切分
 │   ├── assembler.go           # 按 msgID 的分片重组器（超时/并发组数/内存上限）
 │   ├── id.go                  # 雪花 ID 生成器（实例级）
-│   ├── client.go              # 客户端：状态机、心跳/重连、Put/Get/Notice、Context API、Ping、PutResult 回调
-│   ├── servers.go             # 服务端：worker pool、会话表、去重、Notice/Get、Set/GetFromClient
+│   ├── client.go              # 客户端：状态机、心跳/重连、Put/Get/Notice、Context API、Ping、PutResult 回调、OnEvent/Stats
+│   ├── servers.go             # 服务端：worker pool、会话表、去重、Notice/Get、Set/GetFromClient、OnEvent/Stats
 │   ├── netguard.go            # IP/名称黑白名单（ACL）与每 IP 令牌桶限速
 │   ├── backlog.go             # 实例级积压与 name.udb 持久化
 │   ├── version.go
 │   ├── internal/testproxy/    # 仅测试用的弱网 UDP 代理
-│   └── *_test.go              # 单元/集成/fuzz/benchmark（含 bench_test.go、§4.4 的 perf_test.go、DX 的 dx_test.go）
+│   └── *_test.go              # 单元/集成/fuzz/benchmark（含 bench_test.go、§4.4 的 perf_test.go、DX 的 dx_test.go、§4.5 的 obs_test.go）
 ├── benchgate/                 # benchmark 回归门禁工具（main.go + main_test.go，属根 module）
 ├── tcp/                       # 仅 version.go，TCP 尚未实现
-├── _examples/                 # 可编译示例（单 module：basic/notice/security/embed）
+├── _examples/                 # 可编译示例（单 module：basic/notice/security/embed/metrics）
 ├── docs/bench-baseline.md     # v0.1 基线、缺陷修复与 §4.4 PERF 执行记录（含 v0.0.3 对比数据）
 ├── PLAN.md                    # 需求、审计（C1–C15）与迭代计划
 ├── TODOLIST.md                # 历史待办（部分已被 PLAN 取代）
@@ -850,7 +926,7 @@ go run ./benchgate udp/bench-prev.txt udp/bench-new.txt 25 1000
 
 CI 的 bench job 只在 `push` 触发：从 actions cache 恢复上一轮基线 → 跑基准 → `benchgate` 以 25% 阈值 / 1000ns 最小绝对差做回归门禁 → 保存新基线并归档输出；首次无缓存基线时自动跳过（详见「性能与基准」）。
 
-弱网/重连/去重场景的集成用例在 [udp/integration_test.go](./udp/integration_test.go)，线格式/重放窗口用例在 [udp/wire_test.go](./udp/wire_test.go)，积压恢复用例在 [udp/backlog_test.go](./udp/backlog_test.go)，分片端到端与重组器用例分别在 [udp/fragmentation_test.go](./udp/fragmentation_test.go)、[udp/assembler_test.go](./udp/assembler_test.go)，ACL/限速用例在 [udp/netguard_test.go](./udp/netguard_test.go)，SEC-01~09 安全用例在 [udp/security_test.go](./udp/security_test.go)，§4.3 易用性 API（`Context`/handler 错误语义/`PutResult`/`Set`/`GetFromClient`/`Ping`）用例在 [udp/dx_test.go](./udp/dx_test.go)，benchmark 套件在 [udp/bench_test.go](./udp/bench_test.go)，§4.4 性能行为用例（背压/扇出/fsync）在 [udp/perf_test.go](./udp/perf_test.go)，门禁工具见 [benchgate/main.go](./benchgate/main.go)。当前 v0.1 的性能基线、覆盖率与缺陷修复验证见 [docs/bench-baseline.md](./docs/bench-baseline.md)（含 v0.0.3 对比数据）。
+弱网/重连/去重场景的集成用例在 [udp/integration_test.go](./udp/integration_test.go)，线格式/重放窗口用例在 [udp/wire_test.go](./udp/wire_test.go)，积压恢复用例在 [udp/backlog_test.go](./udp/backlog_test.go)，分片端到端与重组器用例分别在 [udp/fragmentation_test.go](./udp/fragmentation_test.go)、[udp/assembler_test.go](./udp/assembler_test.go)，ACL/限速用例在 [udp/netguard_test.go](./udp/netguard_test.go)，SEC-01~09 安全用例在 [udp/security_test.go](./udp/security_test.go)，§4.3 易用性 API（`Context`/handler 错误语义/`PutResult`/`Set`/`GetFromClient`/`Ping`）用例在 [udp/dx_test.go](./udp/dx_test.go)，§4.5 可观测性（`Stats` 扩展/事件 Hook/日志级别与包轨迹/Prometheus 文本）用例在 [udp/obs_test.go](./udp/obs_test.go)，benchmark 套件在 [udp/bench_test.go](./udp/bench_test.go)，§4.4 性能行为用例（背压/扇出/fsync）在 [udp/perf_test.go](./udp/perf_test.go)，门禁工具见 [benchgate/main.go](./benchgate/main.go)。当前 v0.1 的性能基线、覆盖率与缺陷修复验证见 [docs/bench-baseline.md](./docs/bench-baseline.md)（含 v0.0.3 对比数据）。
 
 ## License
 

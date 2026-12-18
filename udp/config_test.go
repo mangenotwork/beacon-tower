@@ -39,6 +39,7 @@ func TestOptionValidation(t *testing.T) {
 		{"服务端名为空", []Option{WithServerName("")}},
 		{"服务端名超长", []Option{WithServerName(strings.Repeat("x", 8))}},
 		{"背压策略非法", []Option{WithQueueFullPolicy(QueueFullPolicy(99))}},
+		{"日志级别非法", []Option{WithLogLevel(LogLevel(99))}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

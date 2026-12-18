@@ -75,6 +75,10 @@ type Client struct {
 	// putAcks 用于保证同一条 Put 的结果回调至多一次（重复 ACK 去重）。
 	putAcks *dedupSet
 
+	// 可观测性（OBS-01/02）。
+	events eventEmitter
+	rtt    rttTracker
+
 	lifeMu   sync.Mutex
 	started  bool
 	stopOnce sync.Once
@@ -204,8 +208,24 @@ func (c *Client) LocalAddr() net.Addr {
 	return c.conn.LocalAddr()
 }
 
-// Stats 返回实例统计快照。
-func (c *Client) Stats() Stats { return c.ctr.snapshot() }
+// Stats 返回实例统计快照（OBS-01）：含积压长度、在线状态与 RTT 近似分位。
+func (c *Client) Stats() Stats {
+	st := c.ctr.snapshot()
+	if c.backlog != nil {
+		st.BacklogLength = c.backlog.len()
+	}
+	if c.Connected() {
+		st.OnlineClients = 1
+	}
+	st.RTT = c.rtt.snapshot()
+	return st
+}
+
+// OnEvent 注册事件 Hook（OBS-02）：覆盖旧 Hook；回调同步执行且会被 recover，不能阻塞。
+func (c *Client) OnEvent(fn func(Event)) { c.events.set(fn) }
+
+// ClearEventHook 注销事件 Hook。
+func (c *Client) ClearEventHook() { c.events.clear() }
 
 // Start 建立 socket、加载积压、启动收发与心跳/重连循环，并立即发起首次握手。
 func (c *Client) Start() error {
@@ -243,6 +263,13 @@ func (c *Client) Start() error {
 	c.lastHeartbeat = time.Now()
 	c.backoff = c.cfg.reconnectMin
 	c.mu.Unlock()
+
+	logWithFields(c.log, LogLevelInfo, "客户端生效配置", map[string]string{
+		"config": redactedConfigSummary(c.cfg, false),
+	})
+	if c.cfg.packetTrace {
+		logWithFields(c.log, LogLevelInfo, "数据报轨迹已开启（debug 级别输出，脱敏）", nil)
+	}
 
 	c.wg.Add(1)
 	go c.readLoop()
@@ -345,6 +372,7 @@ func (c *Client) readLoop() {
 			return
 		}
 		c.ctr.addReceived()
+		c.ctr.addBytesReceived(n)
 		job := &clientJob{buf: buf, n: n, addr: cloneUDPAddr(addr)}
 		if c.cfg.queueFullPolicy == QueueFullBlock {
 			select {
@@ -361,6 +389,7 @@ func (c *Client) readLoop() {
 			buf = c.bufPool.Get().([]byte)
 		default:
 			c.ctr.addDropped()
+			c.events.emit(Event{Type: EventDrop, Addr: addr.String(), Reason: "queue full"})
 			c.bufPool.Put(buf)
 			buf = c.bufPool.Get().([]byte)
 		}
@@ -379,11 +408,13 @@ func (c *Client) handleJob(job *clientJob) {
 	cmd, bootstrap, err := peekWireHeader(job.buf, job.n)
 	if err != nil {
 		c.ctr.addError()
+		c.events.emit(Event{Type: EventDrop, Addr: job.addr.String(), Reason: "bad header: " + err.Error()})
 		return
 	}
 	if bootstrap {
 		if cmd != commandReply {
 			c.ctr.addError()
+			c.events.emit(Event{Type: EventDrop, Addr: job.addr.String(), Reason: "bootstrap non-reply"})
 			return
 		}
 		c.secretMu.RLock()
@@ -396,11 +427,15 @@ func (c *Client) handleJob(job *clientJob) {
 		pkt, err := openPacket(bootKey, true, job.buf[:job.n], job.n)
 		if err != nil {
 			c.ctr.addAuthFail()
+			c.events.emit(Event{Type: EventAuthFailure, Name: c.cfg.name, Addr: job.addr.String(), Reason: "bootstrap decrypt"})
 			return
 		}
 		if pkt.Command != cmd {
 			c.ctr.addError()
 			return
+		}
+		if c.cfg.packetTrace {
+			tracePacketRx(c.log, "client", pkt, job.n)
 		}
 		c.handleConnectReply(secret, pkt.Data)
 		return
@@ -411,12 +446,14 @@ func (c *Client) handleJob(job *clientJob) {
 	c.mu.RUnlock()
 	if sess == nil {
 		c.ctr.addAuthFail()
+		c.events.emit(Event{Type: EventAuthFailure, Name: c.cfg.name, Addr: job.addr.String(), Reason: "no session"})
 		return
 	}
 	pkt, err := openPacket(sess.key, false, job.buf[:job.n], job.n)
 	if err != nil {
 		if errors.Is(err, ErrAuthFailed) {
 			c.ctr.addAuthFail()
+			c.events.emit(Event{Type: EventAuthFailure, Name: c.cfg.name, Addr: job.addr.String(), Reason: "aead verification"})
 		} else {
 			c.ctr.addError()
 		}
@@ -429,6 +466,9 @@ func (c *Client) handleJob(job *clientJob) {
 	if !sess.recv.accept(pkt.Counter) {
 		c.ctr.addReplay()
 		return
+	}
+	if c.cfg.packetTrace {
+		tracePacketRx(c.log, "client", pkt, job.n)
 	}
 
 	if pkt.FragTotal > 1 {
@@ -481,12 +521,14 @@ func (c *Client) handleConnectReply(attemptSecret string, data []byte) {
 	if len(pendingNonce) == 0 || subtle.ConstantTimeCompare(rep.ClientNonce, pendingNonce) != 1 {
 		c.ctr.addAuthFail()
 		c.log.Warnf("握手应答 nonce 校验失败（可能的伪造/重放服务端），已拒绝")
+		c.events.emit(Event{Type: EventAuthFailure, Name: c.cfg.name, Addr: c.host, Reason: "handshake nonce mismatch"})
 		return
 	}
 	// SEC-06：可选的服务端身份校验。
 	if expectedServer != "" && rep.ServerName != expectedServer {
 		c.ctr.addAuthFail()
 		c.log.Warnf("握手应答的服务端名称不符: got=%q want=%q", rep.ServerName, expectedServer)
+		c.events.emit(Event{Type: EventAuthFailure, Name: c.cfg.name, Addr: c.host, Reason: "server name mismatch"})
 		return
 	}
 	key, err := sessionKeyFromSecret(attemptSecret, rep.SessionSalt)
@@ -516,6 +558,10 @@ func (c *Client) handleConnectReply(attemptSecret string, data []byte) {
 
 	if !already {
 		c.log.Infof("与服务端握手成功（%s）", c.host)
+		logWithFields(c.log, LogLevelInfo, "session established", map[string]string{
+			"role": "client", "name": c.cfg.name, "addr": c.host,
+		})
+		c.events.emit(Event{Type: EventConnect, Name: c.cfg.name, Addr: c.host})
 	}
 }
 
@@ -584,11 +630,17 @@ func (c *Client) onPutAck(msgID uint64, state uint8) {
 	case StatusAuthFail:
 		c.markDisconnected("PUT 应答认证失败")
 		return
+	case StatusHandlerError:
+		c.backlog.del(id)
+		c.ctr.addError()
+		c.log.Errorf("服务端 handler 处理失败（msgID=%d），已放弃该消息", msgID)
+		c.events.emit(Event{Type: EventHandlerError, Name: c.cfg.name, Addr: c.host, Reason: "put handler error"})
 	default:
 		// 服务端明确拒绝（label 未注册 / handler 返回 error / 请求非法）：放弃该消息，避免无限重试。
 		c.backlog.del(id)
 		c.ctr.addError()
 		c.log.Errorf("服务端拒绝 Put（msgID=%d, status=%s），已放弃该消息", msgID, status)
+		c.events.emit(Event{Type: EventDrop, Name: c.cfg.name, Addr: c.host, Reason: "put rejected: " + status.String()})
 	}
 	// 只有仍在积压条目里的消息才回调：重复 ACK（分片重复补 ACK）不会触发多次回调。
 	if !hasItem {
@@ -627,14 +679,18 @@ func (c *Client) handleGetRequest(sess *clientSession, msgID uint64, data []byte
 		return
 	}
 	if req.Label == "" {
+		c.ctr.addGetRequest()
 		c.replyWith(sess, msgID, replyPayload{Type: uint8(commandGet), StateCode: stateCodeBadReq})
 		return
 	}
+	c.ctr.addGetRequest()
 	c.handleMu.RLock()
 	fn, ok := c.getHandles[req.Label]
 	c.handleMu.RUnlock()
 	if !ok {
 		c.log.Warnf("收到未注册的 get label=%q", req.Label)
+		c.ctr.addDropped()
+		c.events.emit(Event{Type: EventDrop, Name: c.cfg.name, Addr: c.host, Reason: "unregistered get label"})
 		c.replyWith(sess, msgID, replyPayload{Type: uint8(commandGet), StateCode: stateCodeBadReq})
 		return
 	}
@@ -647,6 +703,7 @@ func (c *Client) handleGetRequest(sess *clientSession, msgID uint64, data []byte
 				panicked = true
 				c.ctr.addError()
 				c.log.Errorf("get handler panic: %v", r)
+				c.events.emit(Event{Type: EventHandlerError, Name: c.cfg.name, Addr: c.host, Reason: "get handler panic"})
 			}
 		}()
 		resp.HandlerCode, resp.Data = fn(c, req.Param)
@@ -731,7 +788,7 @@ func (c *Client) writeMessage(sess *clientSession, cmd commandCode, msgID uint64
 		return ErrNotStarted
 	}
 	for i, chunk := range chunks {
-		wire, err := sess.sealMessage(cmd, c.cfg.name, msgID, uint16(i), total, chunk, c.cfg.maxDatagram)
+		wire, counter, err := sess.sealMessage(cmd, c.cfg.name, msgID, uint16(i), total, chunk, c.cfg.maxDatagram)
 		if err != nil {
 			return fmt.Errorf("封会话包失败: %w", err)
 		}
@@ -739,6 +796,13 @@ func (c *Client) writeMessage(sess *clientSession, cmd commandCode, msgID uint64
 			return fmt.Errorf("发送会话包失败: %w", err)
 		}
 		c.ctr.addSent()
+		c.ctr.addBytesSent(len(wire))
+		if c.cfg.packetTrace {
+			tracePacketTx(c.log, "client", wireMeta{
+				Command: cmd, Name: c.cfg.name, MsgID: msgID,
+				FragIndex: uint16(i), FragTotal: total, Counter: counter,
+			}, len(wire))
+		}
 	}
 	return nil
 }
@@ -901,6 +965,7 @@ func (c *Client) markDisconnected(reason string) {
 	c.mu.Unlock()
 	if wasConnected {
 		c.log.Warnf("连接断开（%s），开始重连", reason)
+		c.events.emit(Event{Type: EventDisconnect, Name: c.cfg.name, Addr: c.host, Reason: reason})
 	}
 }
 
@@ -952,6 +1017,9 @@ func (c *Client) drainOnce(now time.Time) {
 		c.mu.RUnlock()
 		if sent && now.Sub(last) < resendAfter {
 			continue
+		}
+		if sent {
+			c.ctr.addRetransmission()
 		}
 		if !c.sendPut(item) {
 			return
@@ -1007,6 +1075,7 @@ func (c *Client) Put(label string, data []byte) error {
 		return err
 	}
 	if err := c.backlog.add(backlogItem{ID: int64(msgID), Label: label, Body: payload}); err != nil {
+		c.events.emit(Event{Type: EventBacklogOverflow, Name: c.cfg.name, Addr: c.host, Reason: err.Error()})
 		return err
 	}
 	if c.Connected() {
@@ -1102,6 +1171,8 @@ func (c *Client) getWithContext(ctx context.Context, label string, param []byte,
 		c.markDisconnected("GET 发送失败")
 		return nil, fmt.Errorf("beacon-tower: 发送 Get 失败: %w", err)
 	}
+	start := time.Now()
+	c.ctr.addGetRequest()
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -1113,8 +1184,11 @@ func (c *Client) getWithContext(ctx context.Context, label string, param []byte,
 		if r.handlerCode != HandlerOK {
 			return r.data, &RemoteError{Status: StatusOK, HandlerCode: r.handlerCode}
 		}
+		c.ctr.addGetSuccess()
+		c.rtt.observe(time.Since(start))
 		return r.data, nil
 	case <-timer.C:
+		c.ctr.addGetTimeout()
 		return nil, fmt.Errorf("%w: Get label=%q", ErrTimeout, label)
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -1180,6 +1254,7 @@ func (c *Client) pingWithContext(ctx context.Context, timeout time.Duration) (ti
 	defer timer.Stop()
 	select {
 	case rtt := <-pending.ch:
+		c.rtt.observe(rtt)
 		return rtt, nil
 	case <-timer.C:
 		return 0, fmt.Errorf("%w: Ping", ErrTimeout)

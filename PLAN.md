@@ -508,6 +508,21 @@
 
 **注意**：`QueueFullBlock` 阻塞读循环换不丢包，实时性敏感场景建议默认 Drop；解压输出/临时缓冲仍约 2.6KB/条分配；benchmark 只适合同机前后对比，CI 门禁基于缓存基线。`bytes.Buffer` 未做池化（返回值所有权交给调用方，池化需深拷贝、收益为负）；Notice 未实现全局定时器堆，但已消除 per-message goroutine 并由 8 worker 扇出，开销可控。
 
+## 17. OBS-01 ~ OBS-04 执行记录（2026-12-18）
+
+**结论**：§4.5 可观测性条目全部落地；`Stats()` 从「几个计数器」升级为可排障、可接监控的完整快照，并新增事件 Hook 与 Prometheus 文本导出。
+
+| 需求 | 状态 | 实现与验证 |
+| --- | --- | --- |
+| OBS-01 Stats 快照 | **本轮完成** | 新增 `BytesReceived/BytesSent`、`UnknownCommands`、`Retransmissions`、`GetRequests/GetSuccesses/GetTimeouts`、`NoticeSent/NoticeAcked/NoticeFailed`、`BacklogLength`、`OnlineClients`、`RTT{RTTStats}`（指数桶近似 P50/P95/P99/Avg/Max）；`Servers.Stats()` 附带在线数与 RTT，`Client.Stats()` 附带积压长度；`TestOBS01StatsSnapshot`、`TestOBS01RTTHistogram` |
+| OBS-02 事件 Hook | **本轮完成** | `Servers.OnEvent / ClearEventHook`、`Client.OnEvent / ClearEventHook`；`EventType` 覆盖 connect/disconnect/auth_failure/drop/backlog_overflow/handler_error；回调同步执行 + recover（不可阻塞）；埋点覆盖握手成功、超时剔除、AEAD/ACL/名称/限速拒绝、队列满、未知指令、未注册 label、handler panic/error、积压写入失败；`TestOBS02Events` |
+| OBS-03 日志分级/结构化/轨迹 | **本轮完成** | `WithLogLevel(LogLevel)`（默认 Info，对注入 Logger 同样过滤）、`NewTextLoggerLevel`、`StructuredLogger` 可选接口（key=value 字段输出）、`WithPacketTrace(bool)`（debug 级别打印脱敏数据报轨迹）；启动输出「生效配置」（`redactedConfigSummary`，绝不含 connectCode/secret）；`TestOBS03LogLevelAndPacketTrace` |
+| OBS-04 指标适配示例 | **本轮完成** | `Stats.PrometheusText(prefix)` 输出 Prometheus 文本格式（零依赖，counter/gauge，RTT 分位以纳秒 gauge）；`_examples/metrics` 用标准库 `net/http` 暴露 `/metrics`，实测 `curl 127.0.0.1:9090/metrics` 返回完整指标；`TestOBS04PrometheusText` |
+
+**验证**：`go vet` 通过；`go test ./... -count=3` 全绿（约 26s）；覆盖率 udp **75.9%** / testproxy 88.5%；`_examples` 全部可编译并通过 vet；metrics 示例运行后 `/metrics` 拉取成功（`beacon_tower_packets_received_total` 等 20+ 指标）。benchmark 不受影响（OBS 埋点仅为原子计数与可选 debug 分支）。
+
+**破坏性**：无（Stats 为新增字段、新增方法/类型/Option）；注入的自定义 Logger 会受 `WithLogLevel` 过滤（默认 Info，行为向后兼容）；`WithPacketTrace` 默认关闭。
+
 ## 附录 A：旧 TODOLIST 与新需求映射
 
 | 旧 TODO（`TODOLIST.md`） | 归入 | 版本 |
