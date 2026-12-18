@@ -10,7 +10,7 @@
 2. **差距是系统性的**：0 个测试、无 CI、本地无 `-race` 能力；并发 map/生命周期/安全/包级全局/大包/去重等 P0 缺口共 15 项（§1.3）。
 3. **最痛的三件事**：① 库接管信号并 `os.Exit`、并发 map 可能 fatal —— 嵌进宿主程序即埋雷；② 签名明文传输 + DES-ECB + `math/rand` —— 只适合内网可信环境，默认配置不可上公网；③ 无去重、无在线重传、无分片 —— 弱网重复投递、大包静默丢失。
 4. **迭代策略**：先补地基（测试/CI/bench 基线）→ v0.1「可信」（可嵌入 + 安全 + 并发安全）→ v0.2「实用」（线格式 v2 + 分片 + 去重 + 重传 + 积压重写）→ v0.3「好用」（API/文档/TODOLIST 清账）→ v0.4「规模」→ v1.0「冻结」。
-5. **请先拍板 §9 的 D1–D10**，其中 D3（线格式不与 v0.0.3 兼容）、D4（`tcp/` 去留）、D6（场景优先级）直接决定工期与破坏面。
+5. **请先拍板 §9 的 D1–D10**，其中 D3（线格式不与 v0.0.3 兼容）、D4（`tcp/` 去留，已决策移除）、D6（场景优先级）直接决定工期与破坏面。
 
 ---
 
@@ -20,7 +20,7 @@
 
 | 项 | 事实 | 复核方式 |
 | --- | --- | --- |
-| 代码规模 | `udp/` 12 个 go 文件、约 1800 行；`tcp/` 仅 `version.go` | `git ls-files` |
+| 代码规模 | `udp/` 12 个 go 文件、约 1800 行；`tcp/` 仅 `version.go`（已随 TRANS-01 删除） | `git ls-files` |
 | Go 版本 | `go.mod` 声明 1.19，本机工具链 1.25.0 | `go version` |
 | 第三方依赖 | 无（声明与实况一致） | `go.mod` 无 require |
 | 构建 | 根模块与 `udp` 子模块 `go build ./...` 均通过 | 已验证 |
@@ -29,7 +29,7 @@
 | 格式 | `gofmt -l .` 报全部 19 个 `.go` 文件 | 已验证；根因是 `core.autocrlf=true` 且无 `.gitattributes` |
 | 本地 `-race` | 不可用：`CGO_ENABLED=0` 且无 gcc/clang，`go test -race` 直接报 "requires cgo" | 已验证；`-race` 门禁必须放到 Linux CI 或 WSL/容器 |
 | CI | 无 `.github/`，无任何自动化门禁 | 目录列举 |
-| 版本一致性 | tag `v0.0.3`，README 写 v0.0.3，而 `udp/version.go` = **v0.0.1**，`tcp/version.go` = **v0.1.1** | 直接对照 |
+| 版本一致性 | tag `v0.0.3`，README 写 v0.0.3，而 `udp/version.go` = **v0.0.1**，`tcp/version.go` = **v0.1.1**（`tcp/` 已随 TRANS-01 删除） | 直接对照 |
 | 子模块版本 | 从未打过 `udp/vX.Y.Z` 这类子模块 tag；实测 `go list -m github.com/mangenotwork/beacon-tower/udp@latest` 只能解析到伪版本 `v0.0.0-20261211085151-6b0027308299` | `git tag` + 模块探测 |
 | 示例 | 6 个示例可读，但注释是 GBK→UTF-8 乱码，且锁死 2023 年伪版本 | 读文件 |
 
@@ -186,8 +186,8 @@
 
 ### 4.7 传输扩展（TRANS）
 
-- [P1] **TRANS-01** `tcp/` 去留决策：`tcp/` 目前只有 `version.go`，README 却宣称「规划中」。建议**先移除目录与 README 声明**，真实需求出现后再实现（避免半成品误导用户）。→ v0.4
-- [P2] **TRANS-02** 传输抽象：暂不做 `Transport` 接口抽象（UDP/TCP 语义差异大，过早抽象会绑死协议核心）。→ v1.0 后再评估
+- [P1] **TRANS-01** `tcp/` 去留决策：`tcp/` 目前只有 `version.go`，README 却宣称「规划中」。**已决策移除目录与 README 声明**，真实需求出现后再立项（避免半成品误导用户）。→ 已完成（v0.1.0，见 §18）
+- [P2] **TRANS-02** 传输抽象：暂不做 `Transport` 接口抽象（UDP/TCP 语义差异大，过早抽象会绑死协议核心）。**已决策不抽象**，触发条件与改动清单见 [docs/design-transport.md](./docs/design-transport.md)。→ 已决策（v0.1.0，见 §18）
 
 ---
 
@@ -303,7 +303,7 @@
 - [ ] PERF-02 池化；PERF-05 持久化批量；pprof 报告；benchmark 达到 §2.3 目标。
 - [ ] 8 小时 soak + 长时间弱网回归；内存/goroutine/连接表曲线归档。
 - [ ] OBS-04 指标适配示例（expvar / Prometheus 文本格式）。
-- [ ] TRANS-01 TCP 决策落地（建议：移除 `tcp/` 与 README 声明，记录原因）。
+- [x] TRANS-01 TCP 决策落地（已移除 `tcp/`、记录原因于 [docs/design-transport.md](./docs/design-transport.md)，CI 加守卫）。
 - [ ] ENG-07 仓库治理（模板、贡献指南、安全策略）。
 
 **验收门槛**：20k pps / 1k clients 达标；p99 达标；8h soak 无泄漏无 panic；压测报告归档。
@@ -341,7 +341,7 @@
 | 单人进度滑 | 中 | 中 | 每迭代拆成可独立发布的小 PR；允许发布 alpha tag |
 | 分片/去重引入新复杂度与漏洞 | 中 | 高 | fuzz + 丢包代理 + 3 个 PR 分批过门禁 |
 | 「零依赖」限制性能优化 | 低 | 低 | 标准库足够；真需要时单独立项 |
-| TCP 半成品误导 | 中 | 中 | v0.4 明确移除或立项，README 不再宣称「规划中」 |
+| TCP 半成品误导 | 中 | 中 | **已消除**：`tcp/` 已移除、README 不再宣称「规划中」、CI 守卫防止重新出现 |
 | 包级全局残留导致多实例串数据 | 中 | 高 | 迭代 1 起所有状态挂实例；增加「同进程多实例」集成测试 |
 
 ---
@@ -353,12 +353,12 @@
 | D1 | 0.x 阶段是否允许破坏性变更 | 允许，但每版给迁移指南 | 决定 v0.1/v0.2 的改版空间 |
 | D2 | 是否保持零第三方依赖 | 保持（测试工具也用标准库） | 影响实现手段 |
 | D3 | 线格式是否兼容 v0.0.3 | 不兼容；v0.2 起旧版连接直接拒绝并打日志 | 下游需升级 |
-| D4 | `tcp/` 去留 | v0.4 移除目录与 README 声明，真实需求再立项 | 避免误导 |
+| D4 | `tcp/` 去留 | **已决策：移除目录与 README 声明**（TRANS-01，见 docs/design-transport.md） | 避免误导 |
 | D5 | 最低 Go 版本 | 1.19 → 1.21（可用 `slog`、`min/max`） | 用户的工具链门槛 |
 | D6 | 场景优先级 | 内网监控上报 > S→C 指令下发 > 公网/大包 | 决定门槛与指标 |
 | D7 | 是否要求同进程多实例 | 要求（很多嵌入场景） | 强制实例化改造 |
 | D8 | 大包上限 | 64 KiB（可配 1–64 KiB） | 分片设计 |
-| D9 | 是否做传输抽象层 | v1 前不做，UDP-only | 减少过度设计 |
+| D9 | 是否做传输抽象层 | **已决策：不做**（TRANS-02），仅保留可复用的数据模型（Stats/Event/错误哨兵/Option） | 减少过度设计 |
 | D10 | 是否公开 roadmap/issues | 是，并加模板 | 社区可预期 |
 
 ---
@@ -368,7 +368,7 @@
 - [ ] 按 §1.3 / §4 生成 GitHub issues（C1–C15 为 bug，REL/SEC/DX/PERF/OBS/ENG 为 feature）。
 - [ ] 加 `.gitattributes`（`*.go text eol=lf`）+ `gofmt -w` 全量，提交一次纯格式 commit。
 - [ ] 加 `.github/workflows/ci.yml`：gofmt 检查、`go vet`、`go build`、`go test -race`。
-- [ ] 修 `udp/version.go`/`tcp/version.go` 与 README/tag 不一致；制定 tag 规则（根仓库 vs 子模块）。
+- [ ] 修 `udp/version.go` 与 README/tag 不一致；制定 tag 规则（根仓库 vs 子模块）。（`tcp/version.go` 已随 TRANS-01 删除，不再需要对齐）
 - [ ] 补 3 个最小测试：编解码往返、签名校验、手写 C/S 往返（先建立测试骨架）。
 - [ ] README「已知限制」按本计划 §1.3 更新（把问题列清楚，比隐藏更专业）。
 
@@ -416,7 +416,7 @@
 
 - 已完成：REL-01/02/03/04/07/08/10/11/12/13、SEC-01/02/03/04/05、DX-01/04/05、PERF-01/02（zlib writer 池化）、PERF-04（benchmark）、OBS-01（Stats）、ENG-01（测试骨架）、ENG-03（CI 更新）。
 - 部分完成：DX-03（注册返回 error/panic 回 badReq，Put handler 仍无返回值）、DX-06（README/GoDoc 已重写，示例待 v0.3）、OBS-03（结构化文本日志，未加包轨迹）。
-- 未开始（后续版本）：SEC-06（服务端身份双向认证，v0.2）、REL-09（顺序语义，文档化「不保证顺序」，未做业务侧排序工具）、DX-02（Context API，v0.3）、DX-07（Set 应答/Ping/Get 指定 ClientInfo，v0.3）、OBS-02/04、TRANS-01、子模块 `udp/v0.1.0` tag 与 CI 首推验证。
+- 未开始（后续版本）：SEC-06（服务端身份双向认证，v0.2）、REL-09（顺序语义，文档化「不保证顺序」，未做业务侧排序工具）、DX-02（Context API，v0.3）、DX-07（Set 应答/Ping/Get 指定 ClientInfo，v0.3）、OBS-02/04、子模块 `udp/v0.1.0` tag 与 CI 首推验证（TRANS-01/02 已完成，见 §18）。
 - **REL-05 / REL-06 已在本轮补完成（原计划 v0.2，提前合入），见 §13。**
 
 ### 12.2 破坏性变更（迁移必读）
@@ -522,6 +522,22 @@
 **验证**：`go vet` 通过；`go test ./... -count=3` 全绿（约 26s）；覆盖率 udp **75.9%** / testproxy 88.5%；`_examples` 全部可编译并通过 vet；metrics 示例运行后 `/metrics` 拉取成功（`beacon_tower_packets_received_total` 等 20+ 指标）。benchmark 不受影响（OBS 埋点仅为原子计数与可选 debug 分支）。
 
 **破坏性**：无（Stats 为新增字段、新增方法/类型/Option）；注入的自定义 Logger 会受 `WithLogLevel` 过滤（默认 Info，行为向后兼容）；`WithPacketTrace` 默认关闭。
+
+## 18. TRANS-01 / TRANS-02 执行记录（2026-12-18）
+
+**结论**：传输层决策已落地并固化为「可验证的约束」，而不是只写在文档里。决策全文见 [docs/design-transport.md](./docs/design-transport.md)。
+
+| 需求 | 状态 | 实现 |
+| --- | --- | --- |
+| **TRANS-01** `tcp/` 去留 | **完成（移除）** | `git rm -r tcp`（原目录仅 `version.go`，`var version="v0.1.1"` 与仓库 tag 不符，全仓库零 import）；README 顶部/已知限制/项目结构/路线图同步；TODOLIST 旧条目改为「已决策不实现」并附理由链接 |
+| **TRANS-02** 传输抽象 | **完成（明确不做）** | 代码中**无**任何 `Transport`/`Conn` 抽象；决策文档记录 5 条理由（语义差异、过早抽象绑死热路径、仅一种真实实现、可逆性、共享数据模型已足够）与 2 条重新评估触发条件 |
+| 决策守卫（工程化） | **完成** | CI 新增 `Verify transport decision (no tcp/ module)` 步骤：`tcp/` 目录重新出现即失败并提示先更新决策文档；gofmt 门禁从 `udp tcp _examples benchgate` 收敛为 `udp _examples benchgate` |
+
+**模块边界（决策后）**：根 module 只剩 `benchgate`（工具）；库本体是独立 module `udp`；`_examples` 是独立 module（`require udp v0.0.0` + `replace ../udp`）；无 `tcp/`。
+
+**验证**：`go build ./...`/`go vet ./...`（根 module、udp、_examples）全部通过；`go test ./...` 全绿；LF 模拟 `gofmt -l udp _examples benchgate` 干净；`actionlint` 0 告警；本地模拟 `tcp/` 重建可让守卫生效（见下）。
+
+**影响**：删除 `tcp/` 是**非破坏性**变更（无任何代码引用它，module path 不变）；下游安装路径始终是 `go get github.com/mangenotwork/beacon-tower/udp`。README 不再出现「TCP 规划中」这类无法兑现的承诺。
 
 ## 附录 A：旧 TODOLIST 与新需求映射
 

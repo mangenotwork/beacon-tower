@@ -26,7 +26,7 @@ permissions:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # 1) 格式门禁：udp/、tcp/、_examples/ 与 benchgate/
+  # 1) 格式门禁 + 传输决策守卫：udp/、_examples/、benchgate/
   # ---------------------------------------------------------------------------
   format:
     name: gofmt (udp + tcp)
@@ -41,15 +41,25 @@ jobs:
           go-version: stable
           cache: false
 
-      - name: Check gofmt (udp + tcp + examples)
+      - name: Check gofmt (udp + examples + benchgate)
         run: |
-          out="$(gofmt -l udp tcp _examples benchgate)"
+          out="$(gofmt -l udp _examples benchgate)"
           if [ -n "$out" ]; then
             echo "::error::以下文件未通过 gofmt，请本地执行 gofmt -w 并提交："
             echo "$out"
             exit 1
           fi
-          echo "gofmt clean: udp/ tcp/ _examples/ benchgate/ 全部已格式化"
+          echo "gofmt clean: udp/ _examples/ benchgate/ 全部已格式化"
+
+      # TRANS-01/TRANS-02 决策守卫：tcp/ 已在 2026-12-18 移除，重新引入必须先更新
+      # docs/design-transport.md 并调整 CI（独立 module、独立 tag）。
+      - name: Verify transport decision (no tcp/ module)
+        run: |
+          if [ -d tcp ]; then
+            echo "::error::tcp/ 目录已按 TRANS-01 决策移除。重新引入前请先更新 docs/design-transport.md。"
+            exit 1
+          fi
+          echo "transport decision OK: 无 tcp/ 目录，无 Transport 抽象层"
 
   # ---------------------------------------------------------------------------
   # 2) 构建 + vet + 测试矩阵

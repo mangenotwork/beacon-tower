@@ -188,3 +188,11 @@ go test -cover ./... -count=1                  # 覆盖率
 | 指标导出（OBS-04） | `Stats.PrometheusText(prefix)`（纯标准库）+ `_examples/metrics` 的 `/metrics` | `TestOBS04PrometheusText`（counter/gauge 文本、RTT 纳秒 gauge、空样本不导出分位）；metrics 示例实测 curl 返回 20+ 指标 |
 
 **性能影响**：埋点均为原子计数 + 一次 map/桶更新；`WithPacketTrace` 默认关闭且只在 debug 输出。端到端吞吐与上一轮同机波动范围内（本轮实测 38,216 put/s、0 lost），未改动热路径数据结构。
+## 13. TRANS-01 / TRANS-02 决策落地（本轮补充）
+
+| 决策 | 结果 | 可验证证据 |
+| --- | --- | --- |
+| TRANS-01 `tcp/` 去留 | **移除** `tcp/`（原仅 `version.go`，全仓库零 import，版本号 v0.1.1 与实际 tag 不符） | `git status` 显示 `tcp/version.go` 删除；根 module 只剩 `benchgate`；`go build ./...`/`go vet ./...` 通过；README/PLAN/TODOLIST 同步；CI 新增 `Verify transport decision` 守卫（本地模拟：无 `tcp/` → exit 0，重建 `tcp/` → exit 1） |
+| TRANS-02 传输抽象 | **不做** `Transport` 抽象 | 代码中无任何 transport 接口（`Servers`/`Client` 直接持有 `*net.UDPConn`）；决策与重评估条件写入 [design-transport.md](./design-transport.md) |
+
+**影响**：非破坏性（无引用、module path 不变）；gofmt 门禁与 CI 目标从 `udp tcp _examples benchgate` 收敛为 `udp _examples benchgate`；库测试与基准不受影响（udp 全绿，bench 数字沿用上一轮）。

@@ -3,7 +3,7 @@
 **基于 UDP 的应用层网络传输协议库**：为 C/S（Client/Server）架构提供认证加密、确认重传、消息分片重组、断线补发、积压持久化与可嵌入的生命周期管理。
 
 > 当前实现为 `udp/` 子模块的 **v0.1.0「可信」重构**（对应 [PLAN.md](./PLAN.md) 迭代 1，修复 C1–C15；原计划 v0.2 的 REL-05/REL-06「线格式 v2 + 消息分片重组」，以及 §4.3 易用性与 API 的 DX-02/03/06/07、§4.4 性能与容量 PERF-01~05、§4.5 可观测性 OBS-01~04 均已并入本次交付）。线格式与 v0.0.3 **不兼容**，双端必须同时升级。
-> Go 1.19+，**零第三方依赖**（仅标准库）。TCP 尚未实现。
+> Go 1.19+，**零第三方依赖**（仅标准库）。**UDP 专用协议库**：不提供 TCP 实现，也不提供传输抽象层（决策与理由见 [docs/design-transport.md](./docs/design-transport.md)）。
 
 ## 特性
 
@@ -792,7 +792,7 @@ mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
 12. **`PutResult` 回调在收包 worker 中执行，不能阻塞**：回调里做耗时操作会拖慢该实例的收包/ACK 处理，应尽快返回或转投自己的队列。同一条 Put 的结果回调**至多一次**（重复 ACK/分片重传的补 ACK 会被去重）；成功与被拒（`StatusBadRequest`/`StatusHandlerError`）都会触发，`StatusAuthFail` 走重连且不触发。回调 panic 会被 recover 并计入 `PacketErrors`。
 13. **RTT 依赖 Go 单调时钟且为桶近似**：`Ping` 用 `time.Since` 计算往返时延；`Stats().RTT` 由指数桶（`1/2/5/10/20/50/100/200/500 ms`、`1/2/5 s` 加溢出桶）近似，分位取「累计占比达标的最小桶上界」（保守近似值）。时钟粒度粗或本机超低延迟时可能返回 `0`（见 [udp/dx_test.go](./udp/dx_test.go) 用例日志）；采样点只有客户端 `Ping`/成功 `Get` 与服务端主动成功 `Get`，只适合判断链路量级，不要当作精确基准或 SLA。
 14. **`Notice`/`NoticeAll` 尚未 `Context` 化**：它们是同步调用、用 `*NoticeRetry` 控制重试，无法用 `ctx` 提前取消；本次 `Context` 化覆盖 `Put`/`Get`/`Ping`、`Wait`/`Stop` 以及服务端 `Get`/`GetAtIP`/`GetFromClient`。
-15. **TCP 未实现**：[tcp/](./tcp) 目前仅有版本文件，README 不再承诺「规划中」的 TCP 能力，是否保留目录待 v0.4 决策。
+15. **仅 UDP，无 TCP、无传输抽象（TRANS-01/TRANS-02 已决策）**：`tcp/` 空壳已移除，本库定位为「在不可靠 UDP 上补可靠性与安全」；不做 `Transport` 接口抽象。重新引入 TCP 或做抽象需先满足 [docs/design-transport.md](./docs/design-transport.md) 中列出的触发条件，并在该文档记录改动。CI 有守卫：`tcp/` 目录重新出现会让构建失败。
 16. **未实现的能力**（PLAN 中列出的后续版本项）：顺序语义、expvar 指标导出等；事件 Hook 与 Prometheus 文本导出已在 §4.5（OBS-02/OBS-04）交付。
 17. **限速默认关闭且按 IP 粒度**：不配置 `WithRateLimit` 时不限速；启用后每个来源 IP 一个令牌桶，**没有**按客户端名称的独立限速；NAT/代理后多个客户端共享同一个桶可能互相影响。桶空闲回收默认 `5m`，key 表硬上限 4096（按最久未访问淘汰）。
 18. **ACL 是静态配置**：IP/名称黑白名单只在 `NewServers` 构造时解析，运行期不能增删条目（修改需重建实例）；非法条目令构造失败；名称是精确匹配，不支持通配/前缀。
@@ -874,7 +874,7 @@ mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
 >
 > REL-05/REL-06 原为 v0.2 计划内容，已随 v0.1.0 一并交付；因此 v0.1.0 的线格式是带分片字段的 v2，而不是早期设计中的短明文头版本。
 
-后续规划（详见 [PLAN.md](./PLAN.md) §6）：v0.2「实用可靠」的顺序语义等（自动分片/重组已提前在 v0.1.0 交付）；v0.3「好用」API 收口（示例已在本次 §4.3 DX 项中重写为可编译的单 module，并纳入 CI）；v0.4「规模」性能与长期稳定性；v1.0 API 冻结。TCP 的实现/移除待 v0.4 决策。
+后续规划（详见 [PLAN.md](./PLAN.md) §6）：v0.2「实用可靠」的顺序语义等（自动分片/重组已提前在 v0.1.0 交付）；v0.3「好用」API 收口（示例已在本次 §4.3 DX 项中重写为可编译的单 module，并纳入 CI）；v0.4「规模」性能与长期稳定性；v1.0 API 冻结。传输层决策（TRANS-01/TRANS-02）已落地：不实现 TCP、不做传输抽象，理由与重新评估条件见 [docs/design-transport.md](./docs/design-transport.md)。
 
 ---
 
@@ -902,12 +902,12 @@ beacon-tower/
 │   ├── internal/testproxy/    # 仅测试用的弱网 UDP 代理
 │   └── *_test.go              # 单元/集成/fuzz/benchmark（含 bench_test.go、§4.4 的 perf_test.go、DX 的 dx_test.go、§4.5 的 obs_test.go）
 ├── benchgate/                 # benchmark 回归门禁工具（main.go + main_test.go，属根 module）
-├── tcp/                       # 仅 version.go，TCP 尚未实现
 ├── _examples/                 # 可编译示例（单 module：basic/notice/security/embed/metrics）
 ├── docs/bench-baseline.md     # v0.1 基线、缺陷修复与 §4.4 PERF 执行记录（含 v0.0.3 对比数据）
+├── docs/design-transport.md   # TRANS-01/TRANS-02 决策记录（为何不做 TCP / 不做传输抽象）
 ├── PLAN.md                    # 需求、审计（C1–C15）与迭代计划
 ├── TODOLIST.md                # 历史待办（部分已被 PLAN 取代）
-├── go.mod                     # 根模块（无第三方依赖）
+├── go.mod                     # 根 module：仅承载工具（benchgate）；库本体是 udp 子模块（零第三方依赖）
 └── README.md
 ```
 
