@@ -136,6 +136,7 @@ func NewClient(host string, opts ...Option) (*Client, error) {
 		MemMax:       cfg.backlogMemMax,
 		BatchSize:    cfg.backlogBatch,
 		FileMaxBytes: cfg.backlogFileMax,
+		DisableSync:  !cfg.backlogFsync,
 	}, logger)
 	if err != nil {
 		return nil, err
@@ -345,6 +346,16 @@ func (c *Client) readLoop() {
 		}
 		c.ctr.addReceived()
 		job := &clientJob{buf: buf, n: n, addr: cloneUDPAddr(addr)}
+		if c.cfg.queueFullPolicy == QueueFullBlock {
+			select {
+			case c.jobCh <- job:
+				buf = c.bufPool.Get().([]byte)
+			case <-c.stopCh:
+				c.bufPool.Put(buf)
+				return
+			}
+			continue
+		}
 		select {
 		case c.jobCh <- job:
 			buf = c.bufPool.Get().([]byte)

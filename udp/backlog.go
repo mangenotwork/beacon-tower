@@ -52,6 +52,9 @@ type backlogConfig struct {
 	BatchSize int
 	// FileMaxBytes >0 时限制积压文件的最大字节数，追加前会预检并返回 ErrPersistence。
 	FileMaxBytes int64
+	// DisableSync 关闭每批 fsync（默认 false 表示开启）。关闭后吞吐更高，
+	// 但崩溃时可能丢失最后一批尚未刷盘的数据（PERF-05）。
+	DisableSync bool
 }
 
 // backlogRecord 是磁盘记录的 JSON 结构（字段名固定，便于向后兼容）。
@@ -335,11 +338,12 @@ func (b *backlog) flushLocked() error {
 			writeErr = fmt.Errorf("%w: append backlog records: %v", ErrPersistence, werr)
 			break
 		}
-		if serr := f.Sync(); serr != nil {
-			writeErr = fmt.Errorf("%w: sync backlog file: %v", ErrPersistence, serr)
-			break
-		}
-		// 已成功落盘的批次移出内存，避免重试时重复追加。
+		if !b.cfg.DisableSync {
+			if serr := f.Sync(); serr != nil {
+				writeErr = fmt.Errorf("%w: sync backlog file: %v", ErrPersistence, serr)
+				break
+			}
+		} // 已成功落盘的批次移出内存，避免重试时重复追加。
 		for i := start; i < end; i++ {
 			b.items.Remove(records[i].elem)
 			delete(b.index, records[i].id)
@@ -421,8 +425,10 @@ func (b *backlog) compactLocked() error {
 	if _, werr := tmp.Write(buf); werr != nil {
 		return fail(werr)
 	}
-	if serr := tmp.Sync(); serr != nil {
-		return fail(serr)
+	if !b.cfg.DisableSync {
+		if serr := tmp.Sync(); serr != nil {
+			return fail(serr)
+		}
 	}
 	_ = tmp.Chmod(backlogFileMode)
 	if cerr := tmp.Close(); cerr != nil {

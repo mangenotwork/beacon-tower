@@ -137,6 +137,67 @@ func BenchmarkBacklogPending64(b *testing.B) {
 	}
 }
 
+// BenchmarkGetRoundTrip 测「客户端 Get → 服务端 handler → 应答」的完整往返延迟（PERF-04）。
+func BenchmarkGetRoundTrip(b *testing.B) {
+	s := startTestServers(b, WithLogger(NopLogger()))
+	if err := s.GetHandleFunc("echo", func(_ *Servers, param []byte) (int, []byte) {
+		return HandlerOK, param
+	}); err != nil {
+		b.Fatalf("注册 get: %v", err)
+	}
+	c := startTestClient(b, serverAddr(s), WithLogger(NopLogger()), WithInsecureDefaults(true))
+	if !waitConnected(b, c, 3*time.Second) {
+		b.Fatal("客户端未完成握手")
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := c.GetTimeout("echo", []byte("x"), 2*time.Second); err != nil {
+			b.Fatalf("Get: %v", err)
+		}
+	}
+}
+
+// BenchmarkPingRoundTrip 测 Ping 空包探测的完整往返延迟（PERF-04 / DX-07）。
+func BenchmarkPingRoundTrip(b *testing.B) {
+	s := startTestServers(b, WithLogger(NopLogger()))
+	c := startTestClient(b, serverAddr(s), WithLogger(NopLogger()), WithInsecureDefaults(true))
+	if !waitConnected(b, c, 3*time.Second) {
+		b.Fatal("客户端未完成握手")
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := c.PingTimeout(2 * time.Second); err != nil {
+			b.Fatalf("Ping: %v", err)
+		}
+	}
+}
+
+// BenchmarkBacklogFlush64 测积压批量落盘（关闭 fsync，衡量批量写吞吐，PERF-05）。
+func BenchmarkBacklogFlush64(b *testing.B) {
+	bl, err := newBacklog(backlogConfig{
+		Dir:         b.TempDir(),
+		FileName:    "bench.udb",
+		MemMax:      1 << 20,
+		BatchSize:   64,
+		DisableSync: true,
+	}, NopLogger())
+	if err != nil {
+		b.Fatalf("newBacklog: %v", err)
+	}
+	body := benchRandom(100)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for j := 0; j < 64; j++ {
+			if err := bl.add(backlogItem{ID: int64(i*64 + j + 1), Label: "put", Body: body}); err != nil {
+				b.Fatalf("add: %v", err)
+			}
+		}
+		if err := bl.flush(); err != nil {
+			b.Fatalf("flush: %v", err)
+		}
+	}
+}
+
 // BenchmarkEndToEndPut 测「客户端 Put → 服务端 handler」的本机吞吐（含压缩 + AEAD）。
 // 本机 loopback 偶发丢包会被计入 lost，不代表协议错误（服务端有重传/去重，但基准不做等待）。
 func BenchmarkEndToEndPut(b *testing.B) {

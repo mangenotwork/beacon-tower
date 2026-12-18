@@ -63,9 +63,10 @@ type options struct {
 	maxDatagram int
 	compression bool
 
-	workers    int
-	queueDepth int
-	logger     Logger
+	workers         int
+	queueDepth      int
+	queueFullPolicy QueueFullPolicy // PERF-01：队列满时丢弃还是阻塞
+	logger          Logger
 
 	heartbeat     time.Duration // 客户端心跳周期；服务端用于计算 onlineTimeout 下界
 	onlineTimeout time.Duration // 服务端剔除超时
@@ -78,6 +79,7 @@ type options struct {
 	backlogMemMax  int
 	backlogBatch   int
 	backlogFileMax int64 // 0 表示不限
+	backlogFsync   bool  // PERF-05：落盘每批是否 fsync（默认 true）
 
 	reconnectMin time.Duration
 	reconnectMax time.Duration
@@ -106,27 +108,29 @@ type options struct {
 
 func defaultOptions() options {
 	return options{
-		name:           "",
-		connectCode:    defaultConnectCode,
-		secret:         defaultSecret,
-		maxDatagram:    defaultMaxDatagram,
-		compression:    true,
-		workers:        0, // 0 表示按 CPU 自动计算
-		queueDepth:     defaultQueueDepth,
-		logger:         nil,
-		heartbeat:      defaultHeartbeat,
-		onlineTimeout:  defaultOnlineTimeout,
-		scanInterval:   defaultScanInterval,
-		getTimeout:     defaultGetTimeout,
-		noticeMax:      defaultNoticeMaxRetry,
-		noticeRetry:    defaultNoticeRetryPeriod,
-		backlogDir:     "",
-		backlogMemMax:  defaultBacklogMemMax,
-		backlogBatch:   defaultBacklogBatch,
-		backlogFileMax: 0,
-		reconnectMin:   defaultReconnectMin,
-		reconnectMax:   defaultReconnectMax,
-		idNode:         -1,
+		name:            "",
+		connectCode:     defaultConnectCode,
+		secret:          defaultSecret,
+		maxDatagram:     defaultMaxDatagram,
+		compression:     true,
+		workers:         0, // 0 表示按 CPU 自动计算
+		queueDepth:      defaultQueueDepth,
+		queueFullPolicy: QueueFullDrop,
+		logger:          nil,
+		heartbeat:       defaultHeartbeat,
+		onlineTimeout:   defaultOnlineTimeout,
+		scanInterval:    defaultScanInterval,
+		getTimeout:      defaultGetTimeout,
+		noticeMax:       defaultNoticeMaxRetry,
+		noticeRetry:     defaultNoticeRetryPeriod,
+		backlogDir:      "",
+		backlogMemMax:   defaultBacklogMemMax,
+		backlogBatch:    defaultBacklogBatch,
+		backlogFileMax:  0,
+		backlogFsync:    true,
+		reconnectMin:    defaultReconnectMin,
+		reconnectMax:    defaultReconnectMax,
+		idNode:          -1,
 
 		drainInterval:     defaultDrainInterval,
 		maxMessage:        defaultMaxMessage,
@@ -311,6 +315,27 @@ func WithBacklogBatch(n int) Option {
 			return fmt.Errorf("%w: backlogBatch 必须 > 0", ErrInvalidArgument)
 		}
 		o.backlogBatch = n
+		return nil
+	}
+}
+
+// WithQueueFullPolicy 设置收包任务队列满时的策略（PERF-01）：QueueFullDrop（默认，丢弃并计数）
+// 或 QueueFullBlock（阻塞读循环等待空位，强背压、不丢包）。
+func WithQueueFullPolicy(policy QueueFullPolicy) Option {
+	return func(o *options) error {
+		if policy != QueueFullDrop && policy != QueueFullBlock {
+			return fmt.Errorf("%w: 未知 queueFullPolicy %d", ErrInvalidArgument, policy)
+		}
+		o.queueFullPolicy = policy
+		return nil
+	}
+}
+
+// WithBacklogFsync 设置积压落盘是否每批 fsync（PERF-05；默认 true）。
+// 关闭可提升落盘吞吐，但进程/机器崩溃时可能丢最后一批未刷盘数据。
+func WithBacklogFsync(enabled bool) Option {
+	return func(o *options) error {
+		o.backlogFsync = enabled
 		return nil
 	}
 }

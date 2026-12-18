@@ -1,7 +1,7 @@
 # beacon-tower CI —— 迭代 0 门禁骨架（v0.1.0 之前）
 # 目标：先把 gofmt / build / vet / test(-race) / bench / nightly fuzz 这条流水线固化下来，
 #       让后续每次重构都有可回归的基线。
-# 当前是骨架：bench 回归阈值尚未接入（只归档输出），fuzz 时长暂定 60s，二者在后续版本收紧。
+# bench 已接入缓存基线回归门禁（benchgate，25% 阈值/1000ns 最小绝对差）；fuzz 时长暂定 60s，后续可收紧。
 # 注意：根模块与 udp 子模块都没有 go.sum，setup-go 一律关闭 cache（cache: false）。
 # _examples/ 已于 v0.1.0 重写为可编译示例：gofmt 门禁与 Linux stable 上的 build/vet 都已纳入。
 
@@ -26,7 +26,7 @@ permissions:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # 1) 格式门禁：udp/、tcp/ 与 _examples/
+  # 1) 格式门禁：udp/、tcp/、_examples/ 与 benchgate/
   # ---------------------------------------------------------------------------
   format:
     name: gofmt (udp + tcp)
@@ -43,13 +43,13 @@ jobs:
 
       - name: Check gofmt (udp + tcp + examples)
         run: |
-          out="$(gofmt -l udp tcp _examples)"
+          out="$(gofmt -l udp tcp _examples benchgate)"
           if [ -n "$out" ]; then
             echo "::error::以下文件未通过 gofmt，请本地执行 gofmt -w 并提交："
             echo "$out"
             exit 1
           fi
-          echo "gofmt clean: udp/ tcp/ _examples/ 全部已格式化"
+          echo "gofmt clean: udp/ tcp/ _examples/ benchgate/ 全部已格式化"
 
   # ---------------------------------------------------------------------------
   # 2) 构建 + vet + 测试矩阵
@@ -126,7 +126,7 @@ jobs:
           retention-days: 7
 
   # ---------------------------------------------------------------------------
-  # 3) 基准测试：只在 push 上跑，输出归档；阈值回归检测留到后续版本
+  # 3) 基准测试：只在 push 上跑；带缓存基线回归门禁（25% 阈值）+ 输出归档
   # ---------------------------------------------------------------------------
   bench:
     name: benchmark (udp)
@@ -142,20 +142,43 @@ jobs:
           go-version: stable
           cache: false
 
+      # PERF-04：用上一轮同分支/主干的基准做回退门禁（阈值 25%、最小绝对差 1000ns）；
+      # 首次运行没有缓存时 benchgate 会跳过并成功退出。
+      - name: Restore previous benchmark baseline
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: udp/bench-prev.txt
+          key: bench-baseline-${{ github.run_id }}
+          restore-keys: |
+            bench-baseline-
+
       - name: Run benchmarks
         working-directory: udp
         run: |
           set +e
-          go test -bench . -benchmem -run '^$' ./... > bench.txt 2>&1
+          go test -bench . -benchmem -run '^$' ./... > bench-new.txt 2>&1
           status=$?
-          cat bench.txt
+          cat bench-new.txt
           exit $status
+
+      - name: Check benchmark regression
+        run: go run ./benchgate udp/bench-prev.txt udp/bench-new.txt 25 1000
+
+      - name: Update benchmark baseline
+        run: cp udp/bench-new.txt udp/bench-prev.txt
+
+      - name: Save benchmark baseline
+        uses: actions/cache/save@v4
+        with:
+          path: udp/bench-prev.txt
+          key: bench-baseline-${{ github.run_id }}
 
       - name: Upload benchmark output
         uses: actions/upload-artifact@v4
         with:
           name: bench-udp
-          path: udp/bench.txt
+          path: udp/bench-new.txt
           if-no-files-found: warn
           retention-days: 7
 

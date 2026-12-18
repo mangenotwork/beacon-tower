@@ -420,6 +420,17 @@ func (s *Servers) readLoop() {
 		}
 		s.ctr.addReceived()
 		job := &serverJob{buf: buf, n: n, addr: cloneUDPAddr(addr)}
+		// PERF-01：队列满时按配置丢弃（默认）或阻塞（强背压）。
+		if s.cfg.queueFullPolicy == QueueFullBlock {
+			select {
+			case s.jobCh <- job:
+				buf = s.bufPool.Get().([]byte)
+			case <-s.stopCh:
+				s.bufPool.Put(buf)
+				return
+			}
+			continue
+		}
 		select {
 		case s.jobCh <- job:
 			buf = s.bufPool.Get().([]byte)
@@ -1208,16 +1219,36 @@ func (s *Servers) noticeTargets(targets []*serverSession, label string, data []b
 		s.reqMu.Unlock()
 	}()
 
+	// PERF-03：广播扇出用有限 worker 池并发写，避免逐个串行拖慢多节点下发；
+	// 重试轮次同样走该路径，不产生 per-message 常驻 goroutine。
+	const noticeFanout = 8
 	send := func() {
-		for _, ss := range targets {
-			if pending.isAcked(ss.addr) {
-				continue
-			}
-			if err := s.writeMessage(ss, commandNotice, id, payload); err != nil {
-				s.ctr.addError()
-				s.log.Debugf("notice 下发失败: name=%q addr=%s err=%v", ss.name, ss.addr, err)
-			}
+		jobs := make(chan *serverSession)
+		var wg sync.WaitGroup
+		workers := noticeFanout
+		if len(targets) < workers {
+			workers = len(targets)
 		}
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for ss := range jobs {
+					if pending.isAcked(ss.addr) {
+						continue
+					}
+					if err := s.writeMessage(ss, commandNotice, id, payload); err != nil {
+						s.ctr.addError()
+						s.log.Debugf("notice 下发失败: name=%q addr=%s err=%v", ss.name, ss.addr, err)
+					}
+				}
+			}()
+		}
+		for _, ss := range targets {
+			jobs <- ss
+		}
+		close(jobs)
+		wg.Wait()
 	}
 	send()
 

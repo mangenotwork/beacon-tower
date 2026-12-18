@@ -74,6 +74,82 @@ func TestDecompressBombLimit(t *testing.T) {
 	}
 }
 
+// TestDecompressRejectsCorruption 覆盖池化解压路径的 zlib 头/尾/字典校验（PERF-02）。
+func TestDecompressRejectsCorruption(t *testing.T) {
+	good, err := compressPayload(bytes.Repeat([]byte("corruption-"), 64))
+	if err != nil {
+		t.Fatalf("compressPayload: %v", err)
+	}
+	clone := func() []byte {
+		out := make([]byte, len(good))
+		copy(out, good)
+		return out
+	}
+
+	// Adler32 校验失败。
+	badAdler := clone()
+	badAdler[len(badAdler)-1] ^= 0xff
+	if _, err := decompressPayload(badAdler); err == nil {
+		t.Fatal("Adler32 被篡改应返回错误")
+	}
+
+	// 非法 CMF。
+	badCMF := clone()
+	badCMF[0] = 0x00
+	if _, err := decompressPayload(badCMF); err == nil {
+		t.Fatal("非法 CMF 应返回错误")
+	}
+
+	// 头校验失败（(CMF<<8+FLG)%31 != 0）。
+	badFLG := clone()
+	badFLG[1]++
+	if _, err := decompressPayload(badFLG); err == nil {
+		t.Fatal("zlib 头校验失败应返回错误")
+	}
+
+	// FDICT 置位（构造一个头校验合法但带预设字典标记的流）。
+	fdictFLG := byte(0)
+	for f := 0; f < 256; f++ {
+		if (0x78*256+f)%31 == 0 && f&0x20 != 0 {
+			fdictFLG = byte(f)
+			break
+		}
+	}
+	if fdictFLG == 0 {
+		t.Fatal("未能构造 FDICT 测试头")
+	}
+	fdict := append([]byte{0x78, fdictFLG}, good[2:]...)
+	if _, err := decompressPayload(fdict); err == nil {
+		t.Fatal("FDICT 应返回不支持错误")
+	}
+
+	// 截断。
+	if _, err := decompressPayload(good[:5]); err == nil {
+		t.Fatal("过短的 zlib 流应返回错误")
+	}
+	if _, err := decompressPayload(good[:len(good)-4]); err == nil {
+		t.Fatal("截断尾部应返回错误")
+	}
+}
+
+// TestDecompressPooledReuse 反复解压不同内容，覆盖 flate 解压器池的 Reset 复用路径。
+func TestDecompressPooledReuse(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		payload := bytes.Repeat([]byte{byte(i)}, 1+i*7)
+		compressed, err := compressPayload(payload)
+		if err != nil {
+			t.Fatalf("compressPayload: %v", err)
+		}
+		out, err := decompressPayload(compressed)
+		if err != nil {
+			t.Fatalf("第 %d 次解压失败: %v", i, err)
+		}
+		if !bytes.Equal(out, payload) {
+			t.Fatalf("第 %d 次解压内容不一致", i)
+		}
+	}
+}
+
 func TestPayloadCodecConcurrent(t *testing.T) {
 	body := bytes.Repeat([]byte("concurrent-codec-"), 16)
 	want := putPayload{Label: "p", Body: body}

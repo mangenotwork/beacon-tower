@@ -410,7 +410,7 @@
 | 测试 | 9 个测试文件重写 + `internal/testproxy`；集成覆盖多客户端隔离/确定性丢包/ACK 丢失去重/Notice 重试/服务端重启/停机积压恢复；fuzz 覆盖 AEAD 解包 |
 | 文档/CI | README 按新 API 重写；`docs/bench-baseline.md` 记录新基线与 C1–C15 验证；CI 的 fuzz target 更新为 `FuzzOpenPacketSession`，集成测试可在 `-race` 下运行 |
 
-**验证结果**：`go vet ./...` 通过；`go test ./... -count=3` 全绿（约 8s）；覆盖率 udp 75.0% / testproxy 88.5%。关键指标对比 v0.0.3：端到端 Put **2,419 → 31,549 put/s**；丢包补发 **4.79s → ≈100ms**；ACK 丢失业务重复执行 **2 次 → 1 次**；ID 突发唯一性 **11/10万 → 20万/20万**。详见 [docs/bench-baseline.md](./docs/bench-baseline.md)。
+**验证结果**：`go vet ./...` 通过；`go test ./... -count=3` 全绿（约 8s）；覆盖率 udp 75.0% / testproxy 88.5%。关键指标对比 v0.0.3：端到端 Put **2,419 → 42,075 put/s**；丢包补发 **4.79s → ≈100ms**；ACK 丢失业务重复执行 **2 次 → 1 次**；ID 突发唯一性 **11/10万 → 20万/20万**。详见 [docs/bench-baseline.md](./docs/bench-baseline.md)。
 
 ### 12.1 需求完成状态（v0.1 范围）
 
@@ -446,7 +446,7 @@
 | REL-12 心跳与状态机 | 完成 | 立即握手、3 次心跳丢失重连、未连接 Get 快速失败、心跳/重连退避可配 |
 | REL-13 积压引擎重写 | 完成 | 实例级积压、长度+CRC32+JSON、原子 compact、只读自身文件、限速批量补发；跨重启恢复用例 |
 
-**验证**：`go vet` 通过；`go test ./... -count=3` 全绿（约 8s）；覆盖率 udp 75.0% / testproxy 88.5%；benchmark 单客户端 Put **31,549 put/s**（0 lost）。详见 [docs/bench-baseline.md](./docs/bench-baseline.md) §6。
+**验证**：`go vet` 通过；`go test ./... -count=3` 全绿（约 8s）；覆盖率 udp 75.0% / testproxy 88.5%；benchmark 单客户端 Put **42,075 put/s**（0 lost）。详见 [docs/bench-baseline.md](./docs/bench-baseline.md) §6。
 
 **破坏性变更（相对上一轮未发布的 15B 头方案）**：包头 15B→30B（新增 magic/version/payloadLen/fragIndex/fragTotal/msgID），msgID 从负载移到包头，负载结构去掉 ID 字段；任何旧构建与新实现不互通，双端必须同时升级。
 
@@ -466,7 +466,7 @@
 | SEC-08 准入名单 | 完成 | IP 精确/CIDR v4/v6 黑白名单 + 客户端名称黑白名单（deny 优先、allow 空不限、非法条目构造报错）；`TestSEC08ACL` 六个子场景 |
 | SEC-09 密钥轮换/清理 | 完成 | `Servers.RotateSecret(secret, grace)`（旧密钥宽限期内仍可握手、已有会话不受影响）、`Servers.RotateConnectCode`、`Client.RotateSecret`（强制重新握手）；无 `signMap` 全局，会话按 onlineTimeout 清理、限速桶按 IdleTTL 清理；`TestSEC09SecretRotation` |
 
-**验证**：`go vet` 通过；`go test ./... -count=3` 全绿（约 22.9s，含 ACL 负向用例）；覆盖率 udp **75.0%** / testproxy 88.5%；benchmark 端到端 Put **31,549 put/s（0 lost）**。详见 [docs/bench-baseline.md](./docs/bench-baseline.md) §9。
+**验证**：`go vet` 通过；`go test ./... -count=3` 全绿（约 22.9s，含 ACL 负向用例）；覆盖率 udp **75.0%** / testproxy 88.5%；benchmark 端到端 Put **42,075 put/s（0 lost）**。详见 [docs/bench-baseline.md](./docs/bench-baseline.md) §9。
 
 **破坏性变更**：secret 最短长度 8→16；默认凭据构造即失败（需显式配置或 `WithInsecureDefaults(true)`）；新增安全相关 Option/API（`WithServerName`/`WithIPAllowList`/`WithIPDenyList`/`WithNameAllowList`/`WithNameDenyList`/`WithRateLimit`/`WithRateLimitIdleTTL`/`WithInsecureDefaults`、`RotateSecret`/`RotateConnectCode`）与 `Stats.RateLimited`、`ErrInsecureDefaults`；握手请求/应答负载新增 nonce/服务端名称字段（线格式仍为 v2，旧实现不受影响的原因是 v2 未对外发布）。
 
@@ -484,13 +484,29 @@
 | DX-06 示例与文档 | **本轮完成** | `_examples/` 重写为单 module（basic/notice/security/embed，require udp v0.0.0 + replace ../udp）；旧 3 组示例目录移除；CI 的 gofmt 门禁与 Linux build/vet 纳入示例；README 示例与命令同步 |
 | DX-07 TODOLIST 清账 | **本轮完成** | `Servers.Set(ClientInfo,...)`（收到 Put 可直接 Set/下发）、`GetFromClient(+Timeout/Context)`（直接针对 ClientInfo Get）、`Ping/PingTimeout/PingContext`（新增 `commandPing=0x6` 空包探测 RTT）；`TestDX07SetGetFromClientPing` |
 
-**验证**：`go vet` 通过；`go test ./... -count=3` 全绿（约 24s）；覆盖率 udp **75.0%** / testproxy 88.5%；`cd _examples && go build ./... && go vet ./...` 通过；benchmark 端到端 Put **31,549 put/s（0 lost）**。详见 [docs/bench-baseline.md](./docs/bench-baseline.md) §10。
+**验证**：`go vet` 通过；`go test ./... -count=3` 全绿（约 24s）；覆盖率 udp **75.0%** / testproxy 88.5%；`cd _examples && go build ./... && go vet ./...` 通过；benchmark 端到端 Put **42,075 put/s（0 lost）**。详见 [docs/bench-baseline.md](./docs/bench-baseline.md) §10。
 
 **Breaking / 注意**：
 - `ServersPutFunc` 由 `func(...)` 变为 `func(...) error`（所有注册处需返回 error；README 与示例已更新）。
 - Get 处理器返回非 0 业务码时，调用方现在拿到「数据 + *RemoteError」（此前只体现在错误文本中）。
 - 新增 `commandPing=0x6` 指令（线格式不变，但旧实现不识别该指令，会按未知指令丢弃）。
 - RTT 依赖 Go 单调时钟，低延迟/粗粒度时钟平台可能为 0；`PutResult` 回调在收包 worker 中执行，不能阻塞；Notice/NoticeAll 暂未 Context 化。
+
+## 16. PERF-01 ~ PERF-05 执行记录（2026-12-17）
+
+**结论**：§4.4 性能与容量条目全部落地；端到端吞吐超过 §2.3 目标（≥20k pps），解压分配从约 43KB/条降到约 2.6KB/条。
+
+| 需求 | 状态 | 实现与验证 |
+| --- | --- | --- |
+| PERF-01 worker pool/背压 | **本轮完成** | 固定 worker + 有界队列已有；新增 `WithQueueFullPolicy`（Drop 默认 / Block 强背压）；`TestPERF01QueueFullBlock`（队列 16、1 worker、慢 handler，50 条零丢包） |
+| PERF-02 池化 | **本轮完成** | 复用 `flate.Reader`（手动 zlib 头/尾 + Adler32 校验）替代每包 `zlib.NewReader`；UDP 读缓冲/zlib writer 池已有。`DecodePayload` 15,548ns/43,096B/20allocs → **10,848ns/2,589B/15allocs**；端到端 B/op 145,812→**15,943** |
+| PERF-03 广播调度 | **本轮完成** | Notice/NoticeAll 改为 8 worker 限并发扇出（无 per-message 常驻 goroutine）；`TestPERF03NoticeFanout` 4 节点全部 ACK |
+| PERF-04 基准套件/门禁 | **本轮完成** | 新增 `BenchmarkGetRoundTrip`(75,551ns) / `BenchmarkPingRoundTrip`(65,511ns) / `BenchmarkBacklogFlush64`(244µs/64条)；新增 `benchgate` 工具 + CI 缓存基线回归门禁（25% 阈值、1000ns 最小绝对差；首次无基线跳过）；benchgate 单测 3 个通过 |
+| PERF-05 积压持久化批量化 | **本轮完成** | 批量写/每批 fsync 已有；新增 `WithBacklogFsync(bool)`（默认 true）；`TestPERF05BacklogFsyncOption` |
+
+**目标对照**：单客户端 Put **42,075 put/s**（目标 ≥20k，已超过）；64KiB 单消息已支持；1,000 在线客户端规模压测尚未做；覆盖率 udp 75.4%。
+
+**注意**：`QueueFullBlock` 阻塞读循环换不丢包，实时性敏感场景建议默认 Drop；解压输出/临时缓冲仍约 2.6KB/条分配；benchmark 只适合同机前后对比，CI 门禁基于缓存基线。`bytes.Buffer` 未做池化（返回值所有权交给调用方，池化需深拷贝、收益为负）；Notice 未实现全局定时器堆，但已消除 per-message goroutine 并由 8 worker 扇出，开销可控。
 
 ## 附录 A：旧 TODOLIST 与新需求映射
 

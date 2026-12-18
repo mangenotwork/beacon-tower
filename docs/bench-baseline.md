@@ -40,27 +40,30 @@ go test -cover ./... -count=1                  # 覆盖率
 | `assembler_test.go` | 分片重组器：乱序/重复/缺片/超时/容量淘汰/64KiB 60 片/并发恰好一次 complete |
 | `internal/testproxy/` | 弱网代理（丢包/延迟/抖动/乱序/复制 + 按方向确定性丢弃），12 个用例 |
 
-覆盖率（`go test -cover ./...`）：`udp` **75.0%**，`internal/testproxy` **88.5%**。
+覆盖率（`go test -cover ./...`）：`udp` **75.4%**，`internal/testproxy` **88.5%**。
 未覆盖主要集中在少量日志/错误分支；目标 ≥80% 留在后续补测。
 
 ## 2. 微基准（本机单次，`-benchtime=1s`）
 
 | 基准 | ns/op | 内存/op | allocs/op |
 | --- | --- | --- | --- |
-| `SealOpenPacket`（256B 负载，AES-256-GCM 封+解，30B 头） | 1,119 | 3,256 B | 11 |
-| `EncodePayload/64B`（JSON+zlib 池化） | 6,196 | 830 B | 6 |
-| `EncodePayload/512B` | 12,507 | 3,455 B | 7 |
-| `DecodePayload/512B` | 15,548 | 43,096 B | 20 |
-| `IDGenerator` | 16.72 | 0 B | 0 |
-| `BacklogAddDel` | 223.2 | 253 B | 3 |
-| `BacklogPending64` | 1,355 | 3,712 B | 65 |
-| `EndToEndPut`（Put→服务端 handler） | 31,714 | 145,812 B | 79 |
+| `SealOpenPacket`（256B 负载，AES-256-GCM 封+解，30B 头） | 1,096 | 3,256 B | 11 |
+| `EncodePayload/64B`（JSON+zlib 池化） | 6,170 | 790 B | 6 |
+| `EncodePayload/512B` | 12,494 | 3,337 B | 7 |
+| `DecodePayload/512B`（复用 flate reader，PERF-02） | 10,848 | 2,589 B | 15 |
+| `IDGenerator` | 16.61 | 0 B | 0 |
+| `BacklogAddDel` | 218.6 | 253 B | 3 |
+| `BacklogPending64` | 1,279 | 3,712 B | 65 |
+| `GetRoundTrip`（Get 完整往返） | 75,551 | 27,028 B | 71 |
+| `PingRoundTrip`（Ping 空包 RTT 往返） | 65,511 | 19,532 B | 51 |
+| `BacklogFlush64`（64 条批量落盘，关闭 fsync） | 244,044 | 90,135 B | 401 |
+| `EndToEndPut`（Put→服务端 handler） | 23,768 | 15,943 B | 64 |
 
 ## 3. 端到端与可靠性（测试观测值）
 
 | 场景 | v0.1 实测 | v0.0.3 基线 |
 | --- | --- | --- |
-| 单客户端 Put 吞吐 | **31,549 put/s** | 2,419 put/s |
+| 单客户端 Put 吞吐 | **42,075 put/s** | 2,419 put/s |
 | 首个 Put 被确定性丢弃 → 补发送达 | **≈100ms** | 4.79s |
 | ACK 丢失后服务端 handler 执行次数 | **1 次**（msgID 去重） | 2 次（重复业务） |
 | Notice ACK 丢失重试后客户端 handler | **1 次** | 无去重（可能重复） |
@@ -127,8 +130,8 @@ go test -cover ./... -count=1                  # 覆盖率
 ## 7. 已知限制（后续版本）
 
 - **单条消息仍受 maxMessage 约束**：默认 64KiB（解压后上限 1MiB），更大的数据需业务层拆分；分片丢失恢复依赖整条重传，极端弱网下会被放大带宽。
-- **解压仍有分配热点**：`DecodePayload` 每条约 43KB 分配（zlib reader 未池化），后续可优化。
-- **`_examples/` 仍是旧 API**：v0.3 按新 API 重写后再纳入 CI 编译门禁。
+- **解压仍有分配**：`DecodePayload` 每条约 **2.6KB** 分配（flate 状态已池化，输出/临时缓冲仍需分配），后续可继续优化。
+- **`_examples/` 已重写并纳入 CI**：单 module + 本地 replace，gofmt/build/vet 均纳入门禁（见 §10）。
 - **子模块 tag 尚未打**：`udp/v0.1.0` 需要单独发布流程（PLAN ENG-05）。
 - **CI 尚未真跑**：本地 Windows 无 cgo，`-race` 与三平台矩阵需首次 push 验证。
 
@@ -152,7 +155,7 @@ go test -cover ./... -count=1                  # 覆盖率
 | 准入名单（SEC-08） | IP/CIDR v4+v6 黑白名单 + 客户端名称黑白名单，deny 优先、非法条目构造报错 | `TestSEC08ACL` 六个子场景、netguard_test ACL |
 | 密钥/连接码轮换（SEC-09） | `Servers.RotateSecret(new, grace)`（旧密钥宽限期可握手、已有会话不受影响）、`RotateConnectCode`、`Client.RotateSecret`（强制重握手）；无包级全局状态，会话/限速桶按超时清理 | `TestSEC09SecretRotation`（已有会话、客户端轮换、新/旧密钥、宽限期外拒绝） |
 
-性能影响：安全能力只作用于握手/每包前的轻量判断（限速桶 1 次 map+mutex、ACL 只读、nonce 校验 16B），端到端 Put 仍为 **31,549 put/s（0 lost）**；`SealOpenPacket` 1,148 ns/op。
+性能影响：安全能力只作用于握手/每包前的轻量判断（限速桶 1 次 map+mutex、ACL 只读、nonce 校验 16B），端到端 Put 仍为 **42,075 put/s（0 lost）**；`SealOpenPacket` 1,096 ns/op。
 ## 10. DX-02/03/06/07 易用性验证（本轮补充）
 
 | 能力 | 实现 | 验证 |
@@ -162,4 +165,15 @@ go test -cover ./... -count=1                  # 覆盖率
 | 示例与文档（DX-06） | `_examples/` 重写为单 module：`basic`/`notice`/`security`/`embed`，`require udp v0.0.0 + replace ../udp`；CI gofmt 含示例、Linux stable 上 build/vet 示例 | `cd _examples && go build ./... && go vet ./...` 通过；README 示例链接与运行命令同步 |
 | Set/GetFromClient/Ping（DX-07） | `Servers.Set(ClientInfo, ...)`、`GetFromClient(+Timeout/Context)`；新增 `commandPing=0x6` + `Client.Ping / PingTimeout / PingContext`（空包往返测 RTT） | `TestDX07SetGetFromClientPing`：Put 回调拿 ClientInfo → Set 下发通知、GetFromClient 取数、Ping 往返成功、伪造 ClientInfo 返回 ErrNotFound |
 
-性能影响：DX 能力均为 API 层封装，端到端 Put 仍 **31,549 put/s（0 lost）**；`SealOpenPacket` 1,119 ns/op。覆盖率 `udp` 75.0%。
+## 11. PERF-01 ~ PERF-05 执行记录（本轮补充）
+
+| 需求 | 实现/数据 | 验证 |
+| --- | --- | --- |
+| **PERF-01 背压** | 固定 worker + 有界队列已有；新增 `WithQueueFullPolicy`（`QueueFullDrop` 默认 / `QueueFullBlock` 强背压） | `TestPERF01QueueFullBlock`：队列 16、worker 1、慢 handler 1ms，50 条数据全部处理且不丢包 |
+| **PERF-02 池化** | 复用 `flate.Reader`（手动解析 zlib 头/尾 + Adler32 校验）替代每包 `zlib.NewReader`；已有 UDP 读缓冲池、zlib writer 池 | `DecodePayload/512B`：15,548 ns/43,096 B/20 allocs → **10,848 ns/2,589 B/15 allocs**；端到端 Put 的 B/op 145,812 → **15,943** |
+| **PERF-03 广播调度** | `Notice`/`NoticeAll` 用 8 worker 限并发扇出重发轮次，无 per-message 常驻 goroutine | `TestPERF03NoticeFanout`：4 节点 `NoticeAll` 全部逐节点 ACK；基础/多客户端集成用例保持通过 |
+| **PERF-04 基准门禁** | 新增 `BenchmarkGetRoundTrip` / `BenchmarkPingRoundTrip` / `BenchmarkBacklogFlush64`；新增 `benchgate` 工具 + CI 缓存基线回归门禁（25% 阈值、最小绝对差 1000 ns；首次无基线自动跳过） | benchgate 自比较 +0.0%、构造 2 倍回退正确 exit 1、缺基线跳过；`go test ./benchgate` 3 个单测通过 |
+| **PERF-05 积压持久化** | 批量写 + 每批 fsync 已有；新增 `WithBacklogFsync(bool)`（默认 true，可关闭换吞吐） | `TestPERF05BacklogFsyncOption`；`BenchmarkBacklogFlush64` 244,044 ns/op（64 条、关闭 fsync） |
+
+**目标对照**：单客户端 Put **42,075 put/s**（目标 ≥20k，已超过）；64 KiB 单消息已支持；1,000 在线客户端尚未做规模压测；覆盖率 `udp` **75.4%**。
+**注意**：`QueueFullBlock` 会阻塞读循环换取不丢包，实时性敏感场景仍建议默认 drop；解压输出/临时缓冲每条约 2.6KB 分配（已池化 flate 状态，后续可继续优化）。`bytes.Buffer` 未池化（返回值需交给调用方，池化要深拷贝、收益为负）；Notice 未引入全局定时器堆，但已无 per-message 常驻 goroutine。

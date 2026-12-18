@@ -2,7 +2,7 @@
 
 **基于 UDP 的应用层网络传输协议库**：为 C/S（Client/Server）架构提供认证加密、确认重传、消息分片重组、断线补发、积压持久化与可嵌入的生命周期管理。
 
-> 当前实现为 `udp/` 子模块的 **v0.1.0「可信」重构**（对应 [PLAN.md](./PLAN.md) 迭代 1，修复 C1–C15；原计划 v0.2 的 REL-05/REL-06「线格式 v2 + 消息分片重组」，以及 §4.3 易用性与 API 的 DX-02/03/06/07 均已并入本次交付）。线格式与 v0.0.3 **不兼容**，双端必须同时升级。
+> 当前实现为 `udp/` 子模块的 **v0.1.0「可信」重构**（对应 [PLAN.md](./PLAN.md) 迭代 1，修复 C1–C15；原计划 v0.2 的 REL-05/REL-06「线格式 v2 + 消息分片重组」，以及 §4.3 易用性与 API 的 DX-02/03/06/07、§4.4 性能与容量 PERF-01~05 均已并入本次交付）。线格式与 v0.0.3 **不兼容**，双端必须同时升级。
 > Go 1.19+，**零第三方依赖**（仅标准库）。TCP 尚未实现。
 
 ## 特性
@@ -20,6 +20,7 @@
 - **密钥轮换** — 服务端 `RotateSecret(newSecret, grace)` 在宽限期内兼容旧密钥、已建立会话不受影响；`RotateConnectCode(code)` 换连接码；客户端 `RotateSecret(newSecret)` 立即用新密钥重新握手。
 - **可观测** — 可注入 `Logger`（默认 stderr，可静默/分级）；`Stats()` 暴露收发包、丢弃、解包错误、认证失败、重放、限速丢弃计数；`OnLineTable()` 返回 `name@addr` 在线快照。
 - **可配置** — 函数式 `Option`，心跳、超时、重试、`maxDatagram`、单条消息上限 `maxMessage`、重组超时/并发组数、积压上限/目录/批量、重连退避、ID 节点号，以及凭据、ACL、限速等安全项均可配；默认值见 [udp/config.go](./udp/config.go)。
+- **性能与容量（§4.4 PERF-01~05）** — 本机实测单客户端 Put **42,075 put/s（0 lost）**（目标 ≥20k）、Get 完整往返 **75,551 ns/op**、Ping RTT **65,511 ns/op**、64 条积压批量落盘约 **244 µs**（`BenchmarkBacklogFlush64`，关闭 fsync）；收包用固定 worker + 有界队列，队列满默认丢弃（可配 `QueueFullBlock` 强背压、不丢包）；`Notice`/`NoticeAll` 用 8 个 worker 限并发扇出；解压路径复用 `flate.Reader`（`DecodePayload` 每条约 2.6KB 分配）；benchmark 套件与 `benchgate` 回归门禁已接入 CI（详见「性能与基准」）。
 - **轻量** — 固定 30 字节明文头 + AEAD 负载，单数据报默认 ≤ 1200 字节（避免 IP 分片）；大消息自动分片，无需业务层拆分；编解码只依赖标准库（`encoding/json`、`compress/zlib`、`crypto/*`）。
 
 ---
@@ -360,7 +361,7 @@ Client                                          Servers
 
 - `Notice(name, label, data, retry)` 面向指定 name 的**所有在线节点**（`name` 为空等价于名称 `"client"`）；`NoticeAll` 面向所有在线节点（任意 name）。
 - 同一条 Notice 使用同一个包头 msgID 逐个目标下发（大负载自动分片）；客户端收到后**先回 ACK**（ACK 通过包头 msgID 关联，负载里不再带 ID），再按 msgID 去重执行 `NoticeHandleFunc`（重试不会重复执行业务）。未注册的 label 也会 ACK，只记录告警——因此 `Acked` 表示**送达**，不代表业务执行成功。
-- 服务端在单次调用内同步等待所有目标 ACK：每轮把未 ACK 的目标重发一遍，间隔 `RetryInterval`，最多重试 `MaxRetry` 次后返回结果。重传是**整条消息级**的（重发全部分片），客户端按 msgID 去重。
+- 服务端在单次调用内同步等待所有目标 ACK：每轮把未 ACK 的目标重发一遍，间隔 `RetryInterval`，最多重试 `MaxRetry` 次后返回结果。重传是**整条消息级**的（重发全部分片），客户端按 msgID 去重。每轮扇出用 8 个 worker 限并发（目标少于 8 个时按目标数），重试轮次复用同一路径，不产生 per-message 常驻 goroutine（PERF-03）。
 - 单条 Notice 编码后超过 `maxMessage` 时直接返回 `ErrMessageTooLarge`（不发送）。
 - 返回值 `NoticeResult{Total, Acked, Failed}`，元素为 `name@addr`；部分失败返回 `ErrNoticePartial`，无任何目标返回 `ErrNotFound`。
 - 默认重试 3 次、间隔 200 ms（未全部 ACK 时最多等待约 800 ms 后返回）；可用 `WithNoticeRetry` 或每次调用的 `*NoticeRetry{MaxRetry, RetryInterval}` 覆盖。
@@ -409,6 +410,15 @@ Client                                          Servers
 
 > `Stop()` 之后不能再启动同一实例；需要重启请重新 `New`。SIGKILL 无法被捕获，宿主程序若要在退出时落盘，请自行监听信号并调用 `Stop()`。
 
+### 8. 背压与并发调度（PERF-01/03）
+
+- **收包背压**：每个实例有固定数量的收包 worker（默认 `min(2×GOMAXPROCS, 32)`，下限 2）与有界任务队列（`WithQueueDepth`，默认 1024，≥ 16）。队列满时的行为由 `WithQueueFullPolicy` 决定：
+  - `QueueFullDrop`（**默认**）：立即丢弃新数据报并累加 `Stats().PacketsDropped`，不阻塞读循环——UDP 语义下最稳，突发流量只会表现为丢包计数。
+  - `QueueFullBlock`：读循环阻塞等待队列空位，**不丢包**换取强背压；慢 handler 会把整个实例的收包读循环一起拖慢（队头阻塞），实时性敏感场景仍建议用默认 Drop。
+- **广播调度**：`Notice`/`NoticeAll` 的每个重试轮次都用 8 个 worker 限并发下发，未 ACK 目标在轮次间重发；扇出无 per-message 常驻 goroutine，目标很多时不会瞬间创建大量 goroutine。
+- **解压复用**：`DecodePayload` 用池化的 `flate.Reader`（手动解析 zlib 头/尾并校验 Adler32）替代每包 `zlib.NewReader`，把每包解压分配从约 40KB 内部状态降到 KB 级（512B 原体约 2.6KB 分配，见「性能与基准」）。
+- **观测**：因队列满而丢弃看 `Stats().PacketsDropped`；`QueueFullBlock` 下队列满不丢包，排障应关注 handler 耗时与读延迟而不是丢弃计数。
+
 ---
 
 ## 消息分片与重组
@@ -439,6 +449,67 @@ Client                                          Servers
   - `Get`：请求/应答不做自动重传，分片丢失或重组超时后表现为 `ErrTimeout`，由调用方决定是否重试。
 - 代价是弱网下可能重复传输已经到达的分片（重复带宽），换取协议简单、无需分片级 ACK。
 - 极端弱网下若在 `WithReassemblyTimeout` 内凑不齐，整条消息会被丢弃：`Put`/`Notice` 依赖下一次整条重传，`Get` 依赖上层重试。
+
+---
+
+## 性能与基准（§4.4 PERF-01~05）
+
+> 数字取自 [docs/bench-baseline.md](./docs/bench-baseline.md) §2 微基准、§3 端到端观测与 §11 PERF-01~05 执行记录，以及 [PLAN.md](./PLAN.md) §4.4 验收表；只用于**同机前后对比**，跨机器绝对数字不可比。
+
+### 1. 本机实测
+
+| 指标 | 基准 | 实测 |
+| --- | --- | --- |
+| 单客户端 Put 吞吐 | `BenchmarkEndToEndPut` | **42,075 put/s（0 lost）**（目标 ≥20k，已超过） |
+| Get 完整往返 | `BenchmarkGetRoundTrip` | **75,551 ns/op**（27,028 B/op，71 allocs/op） |
+| Ping RTT | `BenchmarkPingRoundTrip` | **65,511 ns/op** |
+| 积压批量落盘（64 条、关闭 fsync） | `BenchmarkBacklogFlush64` | **244 µs/op**（244,044 ns/op） |
+| 负载解压（512B 原体） | `BenchmarkDecodePayload/512B` | 10,848 ns/op（2,589 B/op，15 allocs/op） |
+
+- 64 KiB 单条消息已支持（自动分片 + 重组，见「消息分片与重组」）；解压每条约 **2.6KB** 分配（flate 状态已池化，输出/临时缓冲仍需分配）。
+- 端到端 Put 的每操作分配已从 145,812 B 降到 **15,943 B**（PERF-02，复用 flate reader + UDP 读缓冲池）。
+- 单机基准不代表生产容量：1,000 在线客户端的规模压测尚未做（见「已知限制」）。
+
+### 2. 基准套件
+
+基准都定义在 [udp/bench_test.go](./udp/bench_test.go)；§4.4 行为用例在 [udp/perf_test.go](./udp/perf_test.go)。
+
+| 基准 | 内容 |
+| --- | --- |
+| `BenchmarkSealOpenPacket` | 256B 负载 AES-256-GCM 封包 + 解包（含 30B 包头） |
+| `BenchmarkEncodePayload/64B`、`/512B` | JSON + zlib 编码（writer 池化） |
+| `BenchmarkDecodePayload/512B` | zlib 解压 + JSON 解码（flate reader 池化 + Adler32 校验） |
+| `BenchmarkIDGenerator` | 雪花 ID 生成 |
+| `BenchmarkBacklogAddDel` | 积压入队 + 删除 |
+| `BenchmarkBacklogPending64` | 取 64 条待确认积压 |
+| `BenchmarkBacklogFlush64` | 64 条批量落盘（关闭 fsync 衡量吞吐） |
+| `BenchmarkGetRoundTrip` | 客户端 Get → 服务端 handler → 应答的完整往返 |
+| `BenchmarkPingRoundTrip` | Ping 空包探测的完整往返 |
+| `BenchmarkEndToEndPut` | 客户端 Put → 服务端 handler 的端到端吞吐（`-short` 下跳过） |
+
+### 3. 运行基准
+
+```bash
+cd udp
+go test -bench . -benchmem -run '^$' ./...
+```
+
+- **必须**带 `-run '^$'`：否则同进程先跑测试会干扰端到端测量；`-benchtime` 默认 `1s`。
+- 数字与机器/CPU 频率/后台负载强相关，**只能同机前后对比**；弱网/重连/去重场景属于集成测试（`go test -run TestIntegration`），不要混入 benchmark 口径。
+
+### 4. 回归门禁：`benchgate`
+
+[benchgate](./benchgate/main.go) 是仓库根 module 的维护工具，比较两次 `go test -bench` 输出，发现显著性能回退时以非零退出码失败：
+
+```bash
+# 在仓库根目录执行：go run ./benchgate <旧 bench 输出> <新 bench 输出> [阈值百分比=25] [最小绝对差ns=1000]
+cd udp && go test -bench . -benchmem -run '^$' ./... > bench-new.txt
+cd .. && go run ./benchgate udp/bench-prev.txt udp/bench-new.txt 25 1000
+```
+
+- 只比较两边都存在的基准（名字匹配时去掉末尾 `-GOMAXPROCS` 后缀）；新结果比旧结果慢超过 `阈值%` **且**绝对差超过 `最小绝对差ns` 才判为回退，避免噪声误报。
+- 旧文件不存在或为空时打印提示并成功退出（首次运行/缓存未命中不阻塞 CI）；检测到回退时 exit 1，并逐项打印 `旧 -> 新 ns/op` 与百分比。
+- CI 的 bench job 仅在 `push` 触发：从 actions cache 恢复上一轮 `udp/bench-prev.txt` 基线（key 前缀 `bench-baseline-`）→ 跑基准 → `go run ./benchgate udp/bench-prev.txt udp/bench-new.txt 25 1000` → 把本轮结果存回缓存并归档 `bench-udp` artifact；**首次无基线自动跳过**。工具自身有单测：`go test ./benchgate`。
 
 ---
 
@@ -511,6 +582,7 @@ Client                                          Servers
 | `ClientConnInfo` | `Name`、`Online bool`、`IP`、`Addr`、`LastTime int64`（Unix 秒）、`DiscardTime int64`（预留，当前未赋值） |
 | `NoticeRetry` | `MaxRetry int`、`RetryInterval time.Duration`；`nil` 表示使用实例默认配置 |
 | `NoticeResult` | `Total int`、`Acked []string`、`Failed []string`（元素为 `name@addr`） |
+| `QueueFullPolicy` | 收包队列满时的背压策略（`int`）：`QueueFullDrop`(0，默认)、`QueueFullBlock`(1)；`String()` 返回 `drop`/`block` |
 | `StatusCode` | 应答状态码 `uint8`：`StatusOK`(0)、`StatusAuthFail`(1)、`StatusBadRequest`(2)、`StatusHandlerError`(3)；`String()` 返回 `ok`/`auth_failed`/`bad_request`/`handler_error` |
 | `HandlerCode` | Get 处理器业务码约定（`int`）：`HandlerOK=0`（成功）、`HandlerBadRequest=1`、`HandlerNotFound=2`；其余值由业务自定义 |
 | `RemoteError` | `Status StatusCode`、`HandlerCode int`；`Error()` 给出脱敏描述；`Unwrap()` 指向 `ErrRemoteError`，故 `errors.Is(err, ErrRemoteError)` 恒成立，`errors.As(err, &re)` 可取两个字段 |
@@ -571,7 +643,9 @@ Client                                          Servers
 | `WithMaxAssemblies(n)` | 两端 | `8` | 每个对端同时进行的重组组数上限，范围 `[1, 64]` |
 | `WithCompression(enabled)` | 两端 | `true` | zlib `BestSpeed`；双端必须一致 |
 | `WithWorkers(n)` | 两端 | 自动 `min(2×GOMAXPROCS, 32)`，下限 2 | 收包 worker 数；显式传必须 > 0 |
-| `WithQueueDepth(n)` | 两端 | `1024` | 收包任务队列；≥ 16；队列满丢弃并计入 `PacketsDropped` |
+| `WithQueueDepth(n)` | 两端 | `1024` | 收包任务队列；≥ 16；队列满时按 `WithQueueFullPolicy` 处理（默认丢弃并计入 `PacketsDropped`） |
+| `WithQueueFullPolicy(policy)` | 两端 | `QueueFullDrop` | 收包队列满策略（PERF-01）：`QueueFullDrop` 丢弃新数据报并计数；`QueueFullBlock` 阻塞读循环等待空位（强背压、不丢包，但可能增加读延迟）；非法值返回 `ErrInvalidArgument` |
+| `WithBacklogFsync(enabled)` | 客户端 | `true` | 积压每批落盘是否 fsync（PERF-05）；关闭后落盘吞吐更高，但崩溃时可能丢最后一批尚未刷盘的数据 |
 | `WithHeartbeat(d)` | 两端 | `5s` | 客户端心跳周期；服务端用于计算 `onlineTimeout` 下界 |
 | `WithOnlineTimeout(d)` | 服务端 | `12s`；配置 < 2×心跳 时启动自动放大到 2.5×心跳 | 默认 12s ≥ 2×5s，不触发修正 |
 | `WithScanInterval(d)` | 服务端 | `2s` | 会话超时扫描周期；超过 `onlineTimeout/2` 时自动降低 |
@@ -601,7 +675,7 @@ Client                                          Servers
 | 字段 | 含义 |
 | --- | --- |
 | `PacketsReceived` / `PacketsSent` | 收到/发出的 UDP 数据报数 |
-| `PacketsDropped` | 收包队列满，或应答 channel 满导致的丢弃 |
+| `PacketsDropped` | 收包队列满且策略为 `QueueFullDrop`（默认）时丢弃的数据报数（`QueueFullBlock` 不丢包、不在此计数），以及 Get/Ping 应答 channel 满导致的丢弃 |
 | `PacketErrors` | 解包/业务分发中的格式或逻辑错误 |
 | `AuthFailures` | AEAD 校验失败、会话不存在、连接码/名称不匹配、IP/名称被 ACL 拒绝、nonce 回显校验失败 |
 | `Replays` | 被 64 位重放窗口拒绝的重复/过旧 `counter` |
@@ -626,6 +700,7 @@ Client                                          Servers
 | 服务端 `Get` 返回 `ErrTimeout` | 客户端不在线、客户端未注册对应 Get 处理器、大应答分片丢失/重组超时 | 检查在线表与客户端 debug 日志；必要时调用方重试；确认 `maxMessage` 足够容纳应答 |
 | `Notice` 返回 `ErrNoticePartial` | 部分节点在重试上限内未 ACK（离线、丢包或大消息分片未凑齐） | 查看 `NoticeResult.Failed` 中的 `name@addr`；必要时调大重试次数/重组超时 |
 | `Replays` 持续增长 | 网络重复包/攻击，或抓包重放 | 检查网络；少量增长通常来自重复数据报 |
+| `PacketsDropped` 持续增长 | 收包队列满且为默认 `QueueFullDrop` 策略（handler 慢/突发流量），或 Get/Ping 应答 channel 满 | 调大 `WithQueueDepth`/`WithWorkers`、加快 handler；实时性不敏感且不能丢包的场景可改 `WithQueueFullPolicy(QueueFullBlock)`（用读延迟换不丢包） |
 | `NewServers` / `NewClient` 返回 `ErrInsecureDefaults` | 仍在使用内置默认连接码/密钥（或只配置了一半） | 显式配置 `WithConnectCode` + `WithSecret`（`secret` ≥ 16 字节）；仅开发/测试可 `WithInsecureDefaults(true)` |
 | 合法客户端一直连不上且 `AuthFailures` 增长 | 连接码/密钥不一致、旧密钥已过轮换宽限期、来源 IP/客户端名称被 ACL 拒绝 | 检查 `WithIPAllowList`/`WithIPDenyList`、`WithNameAllowList`/`WithNameDenyList` 与 `RotateSecret` 的 grace；开 debug 日志看 ACL 拒绝/名称不符 |
 | `RateLimited` 增长且部分客户端握手失败 | 触发每 IP 限速（默认关闭） | 确认 `WithRateLimit(perSecond, burst)` 与来源 IP；限速丢弃不回错误包，令牌回补后自动恢复；NAT 后多客户端共享同一 IP 桶 |
@@ -656,6 +731,9 @@ Client                                          Servers
 18. **ACL 是静态配置**：IP/名称黑白名单只在 `NewServers` 构造时解析，运行期不能增删条目（修改需重建实例）；非法条目令构造失败；名称是精确匹配，不支持通配/前缀。
 19. **密钥轮换需双端配合**：`Servers.RotateSecret` 的旧密钥只在 `grace` 内可用于握手，grace 过后旧客户端无法再握手（只能改配置重连）；已建立会话不受轮换影响，按 `onlineTimeout` 自然过期。`Client.RotateSecret` 会立即断线重连，期间 `Get` 返回 `ErrNotConnected`、`Put` 仍先入积压并重连后补发。
 20. **握手防放大是固定阈值**：服务端丢弃长度超过请求 4 倍的连接应答（正常约 1~2 倍），阈值不按链路/流量自适应；异常压缩比或极端配置下可能误伤，需要时确认双端 `WithCompression`/分片参数一致，并从服务端 `PacketErrors` 观察。
+21. **解压仍有分配**：`DecodePayload` 每条约 **2.6KB** 分配（zlib/flate 状态已池化，输出与临时缓冲仍需分配），后续可继续优化；端到端 Put 的每操作分配为 15,943 B（见「性能与基准」）。
+22. **`QueueFullBlock` 用延迟换不丢包**：队列满时阻塞 UDP 读循环，慢 handler 会造成整个实例的队头阻塞、放大读延迟；实时性敏感场景建议保持默认 `QueueFullDrop`（丢弃并计数），只有明确不能丢包时才选 Block。
+23. **规模与基准的边界**：1,000 在线客户端的规模压测**尚未做**，现有数字只是单机/少量节点的基准；`benchgate` 门禁基于 CI 缓存基线（同一 runner 同机对比），跨机器/跨环境绝对数字不可比，首次无基线时自动跳过门禁。
 
 ---
 
@@ -700,9 +778,10 @@ Client                                          Servers
 | `Stats` | 收/发/丢弃/解包错误/认证失败/重放 | 新增 `RateLimited`（服务端每 IP 限速丢弃数） |
 | 错误哨兵 | — | 新增 `ErrInsecureDefaults`、`ErrRateLimited`（内部统计用，不对外返回） |
 | 默认通知重试 | 10 次 / 100 ms | 3 次 / 200 ms |
+| 性能/背压选项 | 无 | 新增 `WithQueueFullPolicy`（默认 `QueueFullDrop`，可选 `QueueFullBlock` 强背压）与 `WithBacklogFsync`（默认 `true`）；均为**非破坏性新增**，旧配置代码无需修改 |
 | 默认 Get 超时 | 1000 ms | 1500 ms |
 
-迁移步骤建议：① 先升级服务端并同时升级所有客户端（或灰度期间双端口并行部署两套实例）；② 把所有 `SetServersConf`/`SetClientConf` 改为 `Option`；③ 去掉对 `Run()` 阻塞与信号的依赖，改由宿主调用 `Start`/`Stop`；④ 检查所有 `Put`/`Get`/处理器注册的返回值并处理 `error`；⑤ 需要断线补发的客户端显式配置 `WithBacklogDir`，并按「客户端名称唯一 + 目录隔离」规划文件名；⑥ 更新 `connectCode` / `secret` 为真实凭据（`secret` ≥ 16 字节；不要依赖默认凭据，否则构造返回 `ErrInsecureDefaults`）；⑦ 对外网/多租户场景评估启用 `WithRateLimit` 与 IP/名称 ACL，并为 `RotateSecret` 规划轮换宽限期；⑧ 按需接入 §4.3 新 API（`Context` 版本、`Ping`、`PutResult` 回调、`Set`/`GetFromClient`、`Remove*`），并让所有 `ServersPutFunc` handler 显式返回 `nil`/`error`；旧示例模块结构（每个示例各自独立 module、v0.0.3 API）已删除，参考 `_examples/` 新结构。
+迁移步骤建议：① 先升级服务端并同时升级所有客户端（或灰度期间双端口并行部署两套实例）；② 把所有 `SetServersConf`/`SetClientConf` 改为 `Option`；③ 去掉对 `Run()` 阻塞与信号的依赖，改由宿主调用 `Start`/`Stop`；④ 检查所有 `Put`/`Get`/处理器注册的返回值并处理 `error`；⑤ 需要断线补发的客户端显式配置 `WithBacklogDir`，并按「客户端名称唯一 + 目录隔离」规划文件名；⑥ 更新 `connectCode` / `secret` 为真实凭据（`secret` ≥ 16 字节；不要依赖默认凭据，否则构造返回 `ErrInsecureDefaults`）；⑦ 对外网/多租户场景评估启用 `WithRateLimit` 与 IP/名称 ACL，并为 `RotateSecret` 规划轮换宽限期；⑧ 按需接入 §4.3 新 API（`Context` 版本、`Ping`、`PutResult` 回调、`Set`/`GetFromClient`、`Remove*`），并让所有 `ServersPutFunc` handler 显式返回 `nil`/`error`；⑨ 可选：按需加 `WithQueueFullPolicy`（默认 `QueueFullDrop`，强背压场景用 `QueueFullBlock`）与 `WithBacklogFsync(false)`（用崩溃时可能丢最后一批换取落盘吞吐），二者均为非破坏性新增。旧示例模块结构（每个示例各自独立 module、v0.0.3 API）已删除，参考 `_examples/` 新结构。
 
 > 本版同时包含原计划 v0.2 的 REL-05/REL-06（线格式 v2 + 消息分片重组）与 §4.3 易用性与 API（DX-02/03/06/07），因此任何按旧方案（短明文头）构建的中间版本也**无法互通**：双端必须一起升级到本版，没有兼容开关。
 
@@ -715,7 +794,7 @@ Client                                          Servers
 | v0.0.1 | UDP 协议基础实现、示例 |
 | v0.0.2 | 打包发布、`Put` 回调增加 `ClientInfo` |
 | v0.0.3 | 旧稳定版：明文签名头、DES-ECB、包级全局状态（本次重构的基线） |
-| **v0.1.0（当前代码）** | **「可信」重构**：AEAD 线格式 v2（30 B 包头，msgID/分片字段在包头）、会话盐握手、防重放、消息分片与重组（原计划 v0.2 的 REL-05/REL-06 提前并入）、实例隔离、`Start/Wait/Stop` 生命周期（含 `WaitContext`/`StopContext`）、错误返回、实例级积压与持久化（独立补发循环）、msgID 去重、逐目标 ACK 的 Notice、§4.2 安全加固（SEC-01~09：默认凭据拒绝、挑战-应答双向认证、每 IP 限速与握手防放大、IP/名称 ACL、密钥/连接码轮换）、§4.3 易用性与 API（DX-02/03/06/07：`Context` 化、handler 错误语义与可注销、`StatusCode`/`HandlerCode`/`RemoteError`、`PutResult` 回调、`Set`/`GetFromClient`/`Ping`、示例重写）、`Option` 配置、Logger 注入、`Stats`/在线表。`udp/version.go` 返回 `v0.1.0` |
+| **v0.1.0（当前代码）** | **「可信」重构**：AEAD 线格式 v2（30 B 包头，msgID/分片字段在包头）、会话盐握手、防重放、消息分片与重组（原计划 v0.2 的 REL-05/REL-06 提前并入）、实例隔离、`Start/Wait/Stop` 生命周期（含 `WaitContext`/`StopContext`）、错误返回、实例级积压与持久化（独立补发循环）、msgID 去重、逐目标 ACK 的 Notice、§4.2 安全加固（SEC-01~09：默认凭据拒绝、挑战-应答双向认证、每 IP 限速与握手防放大、IP/名称 ACL、密钥/连接码轮换）、§4.3 易用性与 API（DX-02/03/06/07：`Context` 化、handler 错误语义与可注销、`StatusCode`/`HandlerCode`/`RemoteError`、`PutResult` 回调、`Set`/`GetFromClient`/`Ping`、示例重写）、`Option` 配置、Logger 注入、`Stats`/在线表、§4.4 性能与容量（PERF-01~05：`WithQueueFullPolicy` 背压策略、解压 flate reader 池化、Notice 8 worker 扇出、benchmark 套件 + `benchgate` CI 回归门禁、`WithBacklogFsync` 积压 fsync 开关）。`udp/version.go` 返回 `v0.1.0` |
 
 > 子模块尚未打 `udp/v0.1.0` 之类的 tag（仓库现有 tag 为 `v0.0.1`–`v0.0.3`），tag 策略见 [PLAN.md](./PLAN.md) ENG-05。
 >
@@ -745,10 +824,11 @@ beacon-tower/
 │   ├── backlog.go             # 实例级积压与 name.udb 持久化
 │   ├── version.go
 │   ├── internal/testproxy/    # 仅测试用的弱网 UDP 代理
-│   └── *_test.go              # 单元/集成/fuzz/benchmark（含 DX-02/03/07 的 dx_test.go）
+│   └── *_test.go              # 单元/集成/fuzz/benchmark（含 bench_test.go、§4.4 的 perf_test.go、DX 的 dx_test.go）
+├── benchgate/                 # benchmark 回归门禁工具（main.go + main_test.go，属根 module）
 ├── tcp/                       # 仅 version.go，TCP 尚未实现
 ├── _examples/                 # 可编译示例（单 module：basic/notice/security/embed）
-├── docs/bench-baseline.md     # v0.1 基线与缺陷修复验证（含 v0.0.3 对比数据）
+├── docs/bench-baseline.md     # v0.1 基线、缺陷修复与 §4.4 PERF 执行记录（含 v0.0.3 对比数据）
 ├── PLAN.md                    # 需求、审计（C1–C15）与迭代计划
 ├── TODOLIST.md                # 历史待办（部分已被 PLAN 取代）
 ├── go.mod                     # 根模块（无第三方依赖）
@@ -762,9 +842,15 @@ cd udp
 go vet ./...
 go test ./... -count=1 -timeout 300s
 go test -bench . -benchmem -run '^$' ./...
+
+# 基准回归门禁（在仓库根目录执行：旧输出 新输出 [阈值%] [最小绝对差ns]）
+cd ..
+go run ./benchgate udp/bench-prev.txt udp/bench-new.txt 25 1000
 ```
 
-弱网/重连/去重场景的集成用例在 [udp/integration_test.go](./udp/integration_test.go)，线格式/重放窗口用例在 [udp/wire_test.go](./udp/wire_test.go)，积压恢复用例在 [udp/backlog_test.go](./udp/backlog_test.go)，分片端到端与重组器用例分别在 [udp/fragmentation_test.go](./udp/fragmentation_test.go)、[udp/assembler_test.go](./udp/assembler_test.go)，ACL/限速用例在 [udp/netguard_test.go](./udp/netguard_test.go)，SEC-01~09 安全用例在 [udp/security_test.go](./udp/security_test.go)，§4.3 易用性 API（`Context`/handler 错误语义/`PutResult`/`Set`/`GetFromClient`/`Ping`）用例在 [udp/dx_test.go](./udp/dx_test.go)。当前 v0.1 的性能基线、覆盖率与缺陷修复验证见 [docs/bench-baseline.md](./docs/bench-baseline.md)（含 v0.0.3 对比数据）。
+CI 的 bench job 只在 `push` 触发：从 actions cache 恢复上一轮基线 → 跑基准 → `benchgate` 以 25% 阈值 / 1000ns 最小绝对差做回归门禁 → 保存新基线并归档输出；首次无缓存基线时自动跳过（详见「性能与基准」）。
+
+弱网/重连/去重场景的集成用例在 [udp/integration_test.go](./udp/integration_test.go)，线格式/重放窗口用例在 [udp/wire_test.go](./udp/wire_test.go)，积压恢复用例在 [udp/backlog_test.go](./udp/backlog_test.go)，分片端到端与重组器用例分别在 [udp/fragmentation_test.go](./udp/fragmentation_test.go)、[udp/assembler_test.go](./udp/assembler_test.go)，ACL/限速用例在 [udp/netguard_test.go](./udp/netguard_test.go)，SEC-01~09 安全用例在 [udp/security_test.go](./udp/security_test.go)，§4.3 易用性 API（`Context`/handler 错误语义/`PutResult`/`Set`/`GetFromClient`/`Ping`）用例在 [udp/dx_test.go](./udp/dx_test.go)，benchmark 套件在 [udp/bench_test.go](./udp/bench_test.go)，§4.4 性能行为用例（背压/扇出/fsync）在 [udp/perf_test.go](./udp/perf_test.go)，门禁工具见 [benchgate/main.go](./benchgate/main.go)。当前 v0.1 的性能基线、覆盖率与缺陷修复验证见 [docs/bench-baseline.md](./docs/bench-baseline.md)（含 v0.0.3 对比数据）。
 
 ## License
 

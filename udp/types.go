@@ -118,6 +118,27 @@ type PutResult struct {
 // ClientPutResultFunc 是 Put 结果回调；在收包 worker 中调用，不能阻塞。
 type ClientPutResultFunc func(c *Client, result PutResult)
 
+// QueueFullPolicy 是收包任务队列满时的背压策略（PERF-01）。
+type QueueFullPolicy int
+
+const (
+	// QueueFullDrop 丢弃新数据报并计数（默认；UDP 语义下最稳，不会阻塞读循环）。
+	QueueFullDrop QueueFullPolicy = iota
+	// QueueFullBlock 阻塞读循环等待队列空位（强背压；可能增加读延迟，但不会丢包）。
+	QueueFullBlock
+)
+
+func (p QueueFullPolicy) String() string {
+	switch p {
+	case QueueFullDrop:
+		return "drop"
+	case QueueFullBlock:
+		return "block"
+	default:
+		return "unknown"
+	}
+}
+
 // dedupSet 是固定容量的 msgID 去重集合（并发安全）。
 // 服务端按客户端名称维护，因此断线重连后仍能识别重复投递（PLAN.md C10）。
 type dedupSet struct {

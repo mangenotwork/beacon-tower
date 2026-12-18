@@ -7,9 +7,12 @@ package udp
 
 import (
 	"bytes"
+	"compress/flate"
 	"compress/zlib"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"hash/adler32"
 	"io"
 	"sync"
 )
@@ -23,6 +26,14 @@ var zlibWriterPool = sync.Pool{
 			panic("beacon-tower: 初始化 zlib writer 失败: " + err.Error())
 		}
 		return w
+	},
+}
+
+// flateReaderPool 复用 flate 解压器（PERF-02）：zlib.NewReader 每次调用会分配约 40KB
+// 内部状态，改成「手动解析 zlib 头/尾 + 复用 flate.Reader.Reset」可把解压分配降到 KB 级。
+var flateReaderPool = sync.Pool{
+	New: func() interface{} {
+		return flate.NewReader(bytes.NewReader(nil))
 	},
 }
 
@@ -42,23 +53,55 @@ func compressPayload(src []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// decompressPayload 解析标准 zlib 流（2B 头 + deflate + 4B Adler32），并复用 flate 解压器。
 func decompressPayload(src []byte) ([]byte, error) {
-	zr, err := zlib.NewReader(bytes.NewReader(src))
-	if err != nil {
+	if len(src) < 6 {
+		return nil, fmt.Errorf("%w: zlib 流过短", ErrMalformedPacket)
+	}
+	cmf, flg := src[0], src[1]
+	if cmf&0x0F != 8 || cmf>>4 > 7 {
+		return nil, fmt.Errorf("%w: 不支持的 zlib CMF 0x%02x", ErrMalformedPacket, cmf)
+	}
+	if (uint16(cmf)*256+uint16(flg))%31 != 0 {
+		return nil, fmt.Errorf("%w: zlib 头校验失败", ErrMalformedPacket)
+	}
+	if flg&0x20 != 0 {
+		return nil, fmt.Errorf("%w: 不支持预设字典（FDICT）", ErrMalformedPacket)
+	}
+
+	compressed := src[2 : len(src)-4]
+	wantAdler := binary.BigEndian.Uint32(src[len(src)-4:])
+
+	reader := flateReaderPool.Get().(io.ReadCloser)
+	resetter, ok := reader.(flate.Resetter)
+	if !ok {
+		_ = reader.Close()
+		return nil, fmt.Errorf("%w: flate reader 不支持 Reset", ErrMalformedPacket)
+	}
+	if err := resetter.Reset(bytes.NewReader(compressed), nil); err != nil {
+		_ = reader.Close()
 		return nil, fmt.Errorf("%w: zlib 打开失败: %v", ErrMalformedPacket, err)
 	}
-	defer func() { _ = zr.Close() }()
 
 	var buf bytes.Buffer
-	lr := io.LimitReader(zr, maxDecompressedSize+1)
+	lr := io.LimitReader(reader, maxDecompressedSize+1)
 	n, err := io.Copy(&buf, lr)
 	if err != nil {
+		_ = reader.Close()
 		return nil, fmt.Errorf("%w: zlib 解压失败: %v", ErrMalformedPacket, err)
 	}
 	if n > maxDecompressedSize {
+		_ = reader.Close()
 		return nil, fmt.Errorf("%w: 解压后超过 %d 字节", ErrMalformedPacket, maxDecompressedSize)
 	}
-	return buf.Bytes(), nil
+	// 完整消费到 EOF 后放回池（不 Close，让下一次 Reset 复用状态）。
+	flateReaderPool.Put(reader)
+
+	out := buf.Bytes()
+	if adler32.Checksum(out) != wantAdler {
+		return nil, fmt.Errorf("%w: 解压后 Adler32 校验失败", ErrMalformedPacket)
+	}
+	return out, nil
 }
 
 // encodePayload 把结构体编码为消息负载：JSON → (可选) zlib。
