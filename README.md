@@ -6,6 +6,9 @@
 > 当前实现为 `udp/` 子模块的 **v1.0.0**（首个 v1 正式版本；包含「可信」重构、线格式 v2 + 消息分片重组、安全加固、易用性 API、性能与可观测性等全部工作，见 [CHANGELOG.md](./CHANGELOG.md)）。线格式与 v0.0.3 **不兼容**，双端必须同时升级。
 > Go 1.19+，**零第三方依赖**（仅标准库）。**UDP 专用协议库**：不提供 TCP 实现，也不提供传输抽象层（决策与理由见 [docs/design-transport.md](./docs/design-transport.md)）。
 
+> 📖 **第一次使用？直接看 [使用指南 docs/usage-guide.md](./docs/usage-guide.md)**：3 分钟跑通 → 场景菜谱（周期上报 / 指令下发 / 请求-响应 / 断网补发 / 大消息 / 嵌入宿主 / 安全上线 / 接监控）→ 配置速查 → 错误对照 → 排障手册 → 上线检查清单。
+> 本 README 是**参考手册**：协议设计、完整 API 摘要、配置全表、迁移指南；文档目录见 [docs/README.md](./docs/README.md)。
+
 ## 特性
 
 - **认证加密** — AES-256-GCM AEAD；密钥由 `secret` 经 `SHA-256` + `HMAC-SHA256` 派生，握手时服务端下发 8 字节随机会话盐；完整 30 字节包头以 AAD 参与认证；不再有明文签名、DES-ECB、明文连接码。
@@ -917,12 +920,17 @@ beacon-tower/
 │   ├── backlog.go             # 实例级积压与 name.udb 持久化
 │   ├── version.go
 │   ├── internal/testproxy/    # 仅测试用的弱网 UDP 代理
-│   └── *_test.go              # 单元/集成/fuzz/benchmark（含 bench_test.go、§4.4 的 perf_test.go、DX 的 dx_test.go、§4.5 的 obs_test.go）
+│   └── *_test.go              # 单元/集成/fuzz/benchmark/全覆盖补测（含 bench_test.go、perf_test.go、dx_test.go、obs_test.go、config_options_test.go、wire_edge_test.go、branch_*.go）
 ├── benchgate/                 # benchmark 回归门禁工具（main.go + main_test.go，属根 module）
+├── versiongate/               # 版本一致性校验/回写工具（VERSION ↔ 代码/README/CHANGELOG）
 ├── _examples/                 # 可编译示例（单 module：basic/notice/security/embed/metrics）
-├── docs/bench-baseline.md     # v0.1 基线、缺陷修复与 §4.4 PERF 执行记录（含 v0.0.3 对比数据）
+├── docs/README.md             # 文档索引（按「你想干什么」选文档）+ 推荐阅读路线
+├── docs/usage-guide.md        # ★ 使用指南（面向使用者：上手/菜谱/配置/排障/上线清单）
+├── docs/bench-baseline.md     # 基线、缺陷修复、PERF 与「全覆盖测试」执行记录（含 v0.0.3 对比数据）
 ├── docs/design-transport.md   # TRANS-01/TRANS-02 决策记录（为何不做 TCP / 不做传输抽象）
+├── docs/agent-skill.md        # 给 AI Agent 用的技能说明（目录结构 / 安装 / 验证）
 ├── PLAN.md                    # 需求、审计（C1–C15）与迭代计划
+├── .agents/skills/beacon-tower/  # ★ Agent 技能：SKILL.md + references/（API/模板/排障/测试/升级）
 ├── TODOLIST.md                # 历史待办（部分已被 PLAN 取代）
 ├── go.mod                     # 根 module：仅承载工具（benchgate）；库本体是 udp 子模块（零第三方依赖）
 └── README.md
@@ -933,13 +941,17 @@ beacon-tower/
 ```bash
 cd udp
 go vet ./...
-go test ./... -count=1 -timeout 300s
+go test ./... -count=1 -timeout 900s
+go test ./... -covermode=atomic -coverprofile=coverage.out -timeout 900s
+go tool cover -func=coverage.out | tail -1        # 合并覆盖率（CI 门禁 >= 90%）
 go test -bench . -benchmem -run '^$' ./...
 
 # 基准回归门禁（在仓库根目录执行：旧输出 新输出 [阈值%] [最小绝对差ns]）
 cd ..
 go run ./benchgate udp/bench-prev.txt udp/bench-new.txt 25 1000
 ```
+
+当前测试规模与覆盖率：**250 个用例**，`udp` 语句覆盖率 **92.3%**、`internal/testproxy` **98.1%**（合并 92.6%）。CI 在 Ubuntu + stable 上强制 **≥90%** 覆盖率门禁；补测中认定的不可达分支（AEAD 构造/`crypto/rand` 失败、`json.Marshal` 失败、I/O 故障等）在 [docs/bench-baseline.md](./docs/bench-baseline.md) §14.3 逐条列出，避免用无意义断言凑数。
 
 CI 的 bench job 只在 `push` 触发：从 actions cache 恢复上一轮基线 → 跑基准 → `benchgate` 以 25% 阈值 / 1000ns 最小绝对差做回归门禁 → 保存新基线并归档输出；首次无缓存基线时自动跳过（详见「性能与基准」）。
 

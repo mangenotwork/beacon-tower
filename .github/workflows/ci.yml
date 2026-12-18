@@ -133,6 +133,21 @@ jobs:
         working-directory: udp
         run: go test -count=1 -timeout 300s ./...
 
+      # 覆盖率门禁：核心包语句覆盖率低于阈值即失败（当前 udp ~92%、testproxy ~98%）。
+      # 阈值取 90% 留出小幅波动空间；如确需下调须在 PR 说明原因。
+      - name: Enforce coverage threshold (ubuntu + stable, 90%)
+        if: runner.os == 'Linux' && matrix.go == 'stable'
+        working-directory: udp
+        run: |
+          set -e
+          total="$(go tool cover -func=coverage.out | tail -1 | awk '{print $3}' | tr -d '%')"
+          echo "total statement coverage: ${total}%"
+          if awk "BEGIN{exit !(${total} < 90)}"; then
+            echo "::error::语句覆盖率 ${total}% 低于阈值 90%，请补充测试"
+            exit 1
+          fi
+          echo "coverage gate OK (>= 90%)"
+
       # 只上传一份覆盖率，避免多个矩阵任务重复 artifact
       - name: Upload coverage (ubuntu + stable only)
         if: runner.os == 'Linux' && matrix.go == 'stable'

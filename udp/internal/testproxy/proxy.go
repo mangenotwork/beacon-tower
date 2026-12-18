@@ -24,6 +24,7 @@ package testproxy
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
 	"net"
 	"sync"
@@ -182,7 +183,8 @@ func New(cfg Config) (*Proxy, error) {
 }
 
 func checkRate(name string, v float64) error {
-	if v < 0 || v > 1 {
+	// NaN 与任何数比较都为假，若不显式拦截会绕过 [0,1] 校验并在 plan 中静默关闭损伤。
+	if math.IsNaN(v) || v < 0 || v > 1 {
 		return fmt.Errorf("testproxy: %s=%v 超出 [0,1]", name, v)
 	}
 	return nil
@@ -252,7 +254,8 @@ func (p *Proxy) SetLossRate(toServer, toClient float64) {
 }
 
 func clampRate(v float64) float64 {
-	if v < 0 {
+	if math.IsNaN(v) || v < 0 {
+		// NaN 无法参与比较：夹到 0（等价于关闭该方向损伤），避免静默透传给 plan。
 		return 0
 	}
 	if v > 1 {

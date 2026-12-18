@@ -40,7 +40,7 @@ go test -cover ./... -count=1                  # 覆盖率
 | `assembler_test.go` | 分片重组器：乱序/重复/缺片/超时/容量淘汰/64KiB 60 片/并发恰好一次 complete |
 | `internal/testproxy/` | 弱网代理（丢包/延迟/抖动/乱序/复制 + 按方向确定性丢弃），12 个用例 |
 
-覆盖率（`go test -cover ./...`）：`udp` **75.9%**，`internal/testproxy` **88.5%**。
+覆盖率（`go test ./... -coverprofile=coverage.out`）：`udp` **92.3%**，`internal/testproxy` **98.1%**（合并 total 92.6%）；CI 设有 **≥90%** 覆盖率门禁。
 未覆盖主要集中在少量日志/错误分支；目标 ≥80% 留在后续补测。
 
 ## 2. 微基准（本机单次，`-benchtime=1s`）
@@ -175,7 +175,7 @@ go test -cover ./... -count=1                  # 覆盖率
 | **PERF-04 基准门禁** | 新增 `BenchmarkGetRoundTrip` / `BenchmarkPingRoundTrip` / `BenchmarkBacklogFlush64`；新增 `benchgate` 工具 + CI 缓存基线回归门禁（25% 阈值、最小绝对差 1000 ns；首次无基线自动跳过） | benchgate 自比较 +0.0%、构造 2 倍回退正确 exit 1、缺基线跳过；`go test ./benchgate` 3 个单测通过 |
 | **PERF-05 积压持久化** | 批量写 + 每批 fsync 已有；新增 `WithBacklogFsync(bool)`（默认 true，可关闭换吞吐） | `TestPERF05BacklogFsyncOption`；`BenchmarkBacklogFlush64` 244,044 ns/op（64 条、关闭 fsync） |
 
-**目标对照**：单客户端 Put **38,216 put/s**（目标 ≥20k，已超过）；64 KiB 单消息已支持；1,000 在线客户端尚未做规模压测；覆盖率 `udp` **75.9%**。
+**目标对照**：单客户端 Put **38,216 put/s**（目标 ≥20k，已超过）；64 KiB 单消息已支持；1,000 在线客户端尚未做规模压测；覆盖率 `udp` **92.3%**。
 **注意**：`QueueFullBlock` 会阻塞读循环换取不丢包，实时性敏感场景仍建议默认 drop；解压输出/临时缓冲每条约 2.6KB 分配（已池化 flate 状态，后续可继续优化）。`bytes.Buffer` 未池化（返回值需交给调用方，池化要深拷贝、收益为负）；Notice 未引入全局定时器堆，但已无 per-message 常驻 goroutine。
 
 ## 12. OBS-01 ~ OBS-04 可观测性验证（本轮补充）
@@ -196,3 +196,60 @@ go test -cover ./... -count=1                  # 覆盖率
 | TRANS-02 传输抽象 | **不做** `Transport` 抽象 | 代码中无任何 transport 接口（`Servers`/`Client` 直接持有 `*net.UDPConn`）；决策与重评估条件写入 [design-transport.md](./design-transport.md) |
 
 **影响**：非破坏性（无引用、module path 不变）；gofmt 门禁与 CI 目标从 `udp tcp _examples benchgate` 收敛为 `udp _examples benchgate`；库测试与基准不受影响（udp 全绿，bench 数字沿用上一轮）。
+## 14. 全覆盖测试补强（2026-12-18）
+
+**目标**：把测试从「覆盖主流程」推到「几乎全覆盖」，并留下不可达分支的明确证据，避免以后用无意义断言充数。
+
+### 14.1 结果
+
+| 对象 | 补强前 | 补强后 | 说明 |
+| --- | --- | --- | --- |
+| `udp` 包（语句） | 75.9% | **92.3%** | 主要在 log/obs/types、config Option、assembler/backlog、wire/netguard、client/servers 分支 |
+| `udp/internal/testproxy` | 88.5% | **98.1%** | clampRate/plan/run/write/cloneAddr/Close 等边界 |
+| 合并 total（`go tool cover -func`） | — | **92.6%** | CI 覆盖率门禁阈值 **90%** |
+| 测试用例数 | ~150 | **250**（`--- PASS` 计数） | 新增 8 个测试文件 |
+
+新增测试文件：
+
+| 文件 | 覆盖重点 |
+| --- | --- |
+| `udp/log_obs_test.go` | 文本日志格式/级别过滤、`StructuredLogger`、`logWithFields`、事件与 RTT 类型、counters 全字段、Stringer、Prometheus prefix 规整 |
+| `udp/config_options_test.go` | 35 个 Option 的合法/非法全矩阵、默认值、`applyOptions` 全部自动修正分支 |
+| `udp/assembler_branch_test.go` | 配置归一化、nil 防御、淘汰顺序、total 不一致、MaxBytes 边界 |
+| `udp/backlog_branch_test.go` | acked 窗口溢出、compact 保留/回收/损坏跳过、rename 回退、fsync/FileMaxBytes、告警预算 |
+| `udp/wire_edge_test.go` | 数据报尺寸边界、header/flags/payloadLen/version 全组合、0xFFFF 上限 |
+| `udp/client_server_ops_test.go` | 两端访问器、Run/WaitContext/StopContext、GetAtIP、Set、NoticeAll 部分失败、客户端 handleGet/Notice/Reply 分支 |
+| `udp/branch_extra_test.go` + `branch_extra2_test.go` + `branch_final_test.go` | 服务端 handleConnect/handleJob 认证与重放、客户端 handleJob 收包分支、Get/Ping 超时与写失败、队列满丢弃、生命周期重复调用 |
+| `udp/internal/testproxy/edge_test.go` | clampRate（NaN/Inf）、SetDropFirst* 归一、Close 后调用、写失败、延迟取消 |
+
+### 14.2 补测过程中发现并修复的源码缺陷
+
+1. **结构化日志绕过级别过滤（OBS-03 真实缺陷）**：`levelFilterLogger.LogStructured` 在下一层实现 `StructuredLogger` 时**无条件直通**，且 `textLogger.LogStructured` 不检查 `min`。结果：`WithLogLevel(LogLevelError)` 下仍会打印 info 级「生效配置」与 debug 级报文轨迹。已修复为「先按级别过滤再透传」，并加用例守卫。
+2. **testproxy 的 NaN 绕过限速/丢包校验**：`checkRate`/`clampRate` 只用 `<0 || >1` 比较，`NaN` 两项均为假 → 配置被接受且该方向丢包被静默关闭。已修复为显式 `math.IsNaN` 拦截（`New` 报错、`SetLossRate` 夹到 0）。
+
+其它记录在案但**未改代码**的行为（属取舍/观察，见各补测报告）：`backlog.compact()` 仅由 `close()` 调用，若在活跃实例上直接调用会使后续 `flush()` 重复追加同 ID（`load` 会按 ID 去重，不丢数据）；`wire.peekWireHeader` 对 `n > len(data)` 复用了「短包」错误信息；分片字段违规在封包侧返回 `ErrInvalidArgument`、在解包侧归 `ErrMalformedPacket`。
+
+### 14.3 不可达分支清单（未硬凑用例）
+
+| 位置 | 原因 |
+| --- | --- |
+| `wire.wireAEAD`（`aes.NewCipher`/`cipher.NewGCM` 失败）、`log.go` `nopLogger` 四方法（空函数体） | 密钥固定 32 B、GCM 标准参数；空函数体无语句 |
+| `wire.sealPacket`/`openPacket` 的 `crypto/rand` 失败、`wireAEAD` 错误返回 | Go 1.24+ `crypto/rand` 语义保证不失败，且 AEAD 构造不可失败 |
+| `protocol.compressPayload`/`decompressPayload` 的 writer/flate 复位错误 | 标准库 writer 对合法输入不返回错误 |
+| `backlog.encodeBacklogRecord`/`compactLocked`/`flushLocked` 的 `json.Marshal`、`Write`/`Sync`/`Close`、rename 回退成功路径 | 字段类型固定不会 marshal 失败；I/O 故障无法确定性注入（Windows 已覆盖 rename 失败的报错分支） |
+| `obs.percentile` 尾部 `return maxNs` | `count>0` 时循环必提前返回 |
+| `config.autoWorkers` 的 `n<2` 下限、`applyOptions` 的 `maxFragments > 65535`、`scanInterval<=0` 回退 | 由取值域推导不可达（已在 config 补测报告中证明） |
+| `netguard.normalizeIPNet` 的 IPv6 `ones<0`/`ones>128`、`parseACLEntry` 归一化失败 | `ParseCIDR` 不会产生该输入 |
+| `servers.Stop`/`client.Stop` 关闭 socket 的非 `net.ErrClosed` 错误、`randomBytes` 失败 | 无法注入 |
+
+### 14.4 如何运行
+
+```bash
+cd udp
+go test ./... -count=1 -timeout 900s                                   # 全量（约 12s）
+go test ./... -covermode=atomic -coverprofile=coverage.out -timeout 900s
+go tool cover -func=coverage.out | tail -1                             # 合并覆盖率（CI 门禁 >= 90%）
+go test ./... -run 'TestWireEdge|TestConfigOption|TestBacklogBranch' -count=3   # 补测稳定性
+```
+
+CI 在 Ubuntu+stable 上执行同样的覆盖率命令，并用 `awk` 校验 `total >= 90`，低于阈值直接失败。

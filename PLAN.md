@@ -176,9 +176,9 @@
 
 ### 4.6 工程化（ENG）
 
-- [P0] **ENG-01** 测试体系：单测（编解码/加解密/签名/ID/分片/积压）、集成（多客户端并发、断线重连、服务端重启补齐）、fuzz（`PacketDecrypt`/分片重组/积压恢复）、`-race`、bench、soak。→ 迭代 0 起步，各迭代补齐
+- [P0] **ENG-01** 测试体系：**已完成（覆盖率 92.3%/98.1%）**——单测/集成/fuzz（3 个 target）/bench 齐备，250 个用例；剩余为 soak 与 `-race`（受本机无 cgo 限制，交 CI）。→ 已完成
 - [P0] **ENG-02** 丢包/乱序测试代理：用标准库自研可注入丢包/延迟/乱序的 UDP 代理（仅测试工具，保持零依赖）。→ 迭代 0
-- [P0] **ENG-03** CI 门禁：GitHub Actions（Linux/Windows/macOS + Go 1.19/1.21+ 矩阵）：gofmt、vet、`test -race`（Linux 必跑，Windows 本地无 cgo 跑不了）、fuzz 定时、覆盖率、bench 回归。→ 迭代 0
+- [P0] **ENG-03** CI 门禁：**已完成**——GitHub Actions 三平台矩阵 + gofmt/vet/build/test(`-race`)/集成非 race/bench 归档与 `benchgate` 回归门禁/**覆盖率 ≥90% 门禁**/nightly fuzz。→ 已完成
 - [P0] **ENG-04** 格式与换行：新增 `.gitattributes`（`*.go text eol=lf`），`gofmt -l` 清零。→ 迭代 0
 - [P0] **ENG-05** 版本与发布：**已完成（v1.0.0）**——仓库根 `VERSION` 为唯一版本源，`versiongate` 校验/回写 `udp/version.go`、README 标记与 CHANGELOG 首节；`udp/vX.Y.Z` 子模块 tag 规则、Keep a Changelog 格式 CHANGELOG、SemVer 兼容承诺均已落地。→ 已完成
 - [P1] **ENG-06** 文档一致性：README 中的 API 表与实际签名对齐（可用脚本/示例编译校验）；所有导出符号有注释。→ v0.3
@@ -587,6 +587,107 @@ go run ./versiongate      # 再校验一次（tag 提示应变为已就绪）
 ```
 
 **v1.0.0 的含义与承诺**：自本版本起对外 API 遵守 SemVer——`MAJOR` 为破坏性（线格式/导出 API/语义）、`MINOR` 为向后兼容新增（新 Option/方法/`Stats` 字段）、`PATCH` 为修复与文档。线格式自带 `version` 字段（当前为 2），是**协议版本**，独立于库版本。
+
+## 20. 全覆盖测试补强（2026-12-18，ENG-01/ENG-03）
+
+**结论**：`udp` 包语句覆盖率 **75.9% → 92.3%**，`internal/testproxy` **88.5% → 98.1%**，合并 total **92.6%**；测试用例 **250** 个，CI 新增 **≥90%** 覆盖率门禁（ENG-03 的「覆盖率」项从此有硬约束）。
+
+### 20.1 做了什么
+
+| 批次 | 新增文件 | 覆盖对象 |
+| --- | --- | --- |
+| 并行补测（4 个子代理） | `log_obs_test.go`、`config_options_test.go`、`assembler_branch_test.go`、`backlog_branch_test.go`、`wire_edge_test.go`、`internal/testproxy/edge_test.go` | 日志/观测类型、35 个 Option 全矩阵、组装器与积压异常分支、线格式边界、弱网代理边界 |
+| 根 agent 补测 | `client_server_ops_test.go`、`branch_extra_test.go`、`branch_extra2_test.go`、`branch_final_test.go` | 两端 API 表面与生命周期、服务端握手/收包认证重放分支、客户端收包/超时/写失败、队列满丢弃 |
+
+### 20.2 补测挖出并修复的 2 个真实缺陷
+
+1. **结构化日志绕过级别过滤（OBS-03）**：`levelFilterLogger.LogStructured` 直通下游 `StructuredLogger` 且不判 `min`，`textLogger.LogStructured` 也不判 —— `WithLogLevel(Error)` 下仍会输出 info 级生效配置与 debug 级包轨迹。已修复（先过滤再透传），并加守卫用例。
+2. **testproxy 接受 NaN 丢包率（测试工具静默失效）**：`checkRate`/`clampRate` 用 `v<0 || v>1` 判断，NaN 恒不成立 → 配置被接受、该方向丢包被静默关闭。已修复（`math.IsNaN` 显式拦截）。
+
+### 20.3 不可达分支（已记录，未硬凑）
+
+`wireAEAD`/`crypto/rand` 失败、`json.Marshal` 失败、`Write/Sync/Close` I/O 故障、`percentile` 尾部、`autoWorkers` 下限、`maxFragments>65535`、`scanInterval<=0` 回退、`normalizeIPNet` 越界夹取、`nopLogger`（空函数体）等，逐条原因见 [docs/bench-baseline.md](./docs/bench-baseline.md) §14.3。
+
+### 20.4 验证
+
+- `go test ./... -count=1` 全绿（约 12s）；`-count=2` 全绿（约 23s，无 flake）
+- `go tool cover -func`：udp 92.3% / testproxy 98.1% / total 92.6%
+- 本地复算 CI 门禁逻辑：`total=92.6 ≥ 90` → PASS
+- `gofmt` 干净、`go vet` 通过、CI YAML 通过 actionlint
+- `-race` 仍受本机无 cgo 限制，需 CI 首次 push 验证（与既有风险一致）
+
+**对 §2.3 目标的结论**：覆盖率目标（≥80%）已达成并显著超出；`CLAUDE`/`README` 中「覆盖率补齐」的规划项可关闭。
+
+## 21. 使用文档编写（2026-12-18）
+
+**背景**：README 已长到 950+ 行，混着协议设计、审计记录、API 全表与迁移指南——对"第一次接入的人"不友好（要从上往下读几百行才能跑起来）。因此把**使用者视角**的内容单独成书。
+
+### 交付
+
+| 文件 | 面向 | 内容 |
+| --- | --- | --- |
+| [`docs/usage-guide.md`](./docs/usage-guide.md) | 使用者 | 3 分钟上手（完整可运行 C/S）→ 核心概念（一张图 + 六个词 + Put/Notice/Get 选择表）→ **场景菜谱**（周期上报/指令下发/请求-响应/断网补发/大消息/嵌入宿主/安全上线/接监控）→ 配置速查（最常改 8 个 + 进阶表）→ 错误处理速查表 → 排障手册（症状→原因→处理）→ 上线检查清单 → FAQ 10 问 → 版本/升级/限制 |
+| [`docs/README.md`](./docs/README.md) | 使用者 | 文档索引：按"你想干什么"选文档 + 推荐阅读路线 + 文档维护约定 |
+| `README.md` | 参考手册 | 顶部新增「第一次使用？直接看使用指南」指引；项目结构补两个 docs 条目 |
+
+### 质量保证（不是"写完就算"）
+
+1. **文档即代码**：使用指南里的 **2 个完整可运行示例**（服务端/客户端）与 **11 个代码片段**全部实际编译验证——
+   - 两个完整程序提取到临时 module（`require udp v0.0.0` + 本地 `replace`）→ `go build` / `go vet` / `gofmt` 全通过；
+   - 11 个片段按"整块包进函数 + 预置公共变量"合成一个程序 → `go vet` 通过（为此顺手修正了 3 处片段自身的不严谨：`res`/`rsp`/`s` 未使用、`opts...` 占位符、片段内重复 `:=`）。
+2. **链接可解析**：`docs/usage-guide.md` 9 个、`docs/README.md` 9 个、`README.md` 47 个相对链接逐条检查，0 缺失；使用指南 10 个目录锚点与 32 个标题逐一比对，全部命中。
+3. **事实以代码为准**：文中的默认值（心跳 5s、在线超时 12s、单条消息 64KiB、单包 1200B、Get 超时 1.5s、Notice 3×200ms、积压 10000/64 等）、错误哨兵、方法签名均来自 `udp/config.go` 与 `go doc`，不是凭记忆写。
+
+### 与其它文档的分工
+
+- **使用指南**：怎么用 + 为什么这样用（不展开协议实现）；
+- **README**：协议设计、包头/握手/重放细节、完整 API 摘要、配置全表、迁移指南；
+- **docs/bench-baseline.md**：可复跑的性能与覆盖率数据；
+- **docs/design-transport.md**：TCP/传输抽象的决策记录；
+- **PLAN.md**：需求、审计、迭代与验收记录。
+
+## 22. AI Agent 技能（Skill）编写（2026-12-18）
+
+**背景**：人类文档（README 950 行、usage-guide 444 行）对 Agent 来说太长——每次提问都全量读会挤占上下文，且最容易踩的坑（默认凭据被拒、`Put` handler 必须返回 `error`、Get handler 注册在错的一端、至少一次语义）埋在长文里。因此新增一份**面向 Agent 的技能**，按「首轮最小上下文 + 按需加载细节」组织。
+
+### 交付
+
+```
+.agents/skills/beacon-tower/
+├── SKILL.md                    # 8 条硬约束 + 交互三选一表 + 最小可运行代码 + 按任务查表 + 交付前自检 + 禁止事项
+└── references/
+    ├── README.md               # 参考目录索引与维护约定
+    ├── api.md                  # 构造/生命周期/处理器/Put/Get/Notice/Stats/Event/错误/Option 全表（9.2KB）
+    ├── patterns.md             # 10 个场景模板（上报+结果、下发/广播/回推、双向 Get、补发、大包、嵌入、安全、监控、编解码、Agent 形态）
+    ├── troubleshooting.md      # 错误类型表 + 症状→原因 + 7 条语义陷阱 + 诊断手段
+    ├── testing.md              # 接入方测试套路 + 反 flaky 清单
+    └── upgrade.md              # 版本源/SemVer/v0.0.x→v1.0.0 迁移/兼容性清单
+docs/agent-skill.md             # 技能说明（结构、发现机制、安装到其它工作区、验证方法）
+```
+README 与 `docs/README.md` 已加入入口链接。
+
+### 关键设计
+
+| 原则 | 落地 |
+| --- | --- |
+| 首轮最小上下文 | `SKILL.md` 只放约束 + 心智模型 + 60 行级最小代码；细节延后到 5 份 references |
+| 约束前置 | 把「最容易写错的 8 条」放在文件开头（默认凭据、handler 返回 error、Get handler 位置、name 唯一、至少一次、64KiB、积压需显式开启、Ack≠业务成功） |
+| 可执行 | 所有代码片段实际编译（见下）+「交付前自检」7 条可勾选 |
+| 不越界 | 明确禁止改库源码、依赖 `wire*`/`assembler` 等非承诺面、把 `Notice` 当业务确认 |
+
+### 质量保证
+
+1. **被发现**：仓库根 `.agents/skills/beacon-tower/SKILL.md` 已出现在本会话的可用技能目录中（`beacon-tower`），说明 DSH 本地技能提供者按 Git 根定位生效。
+2. **frontmatter 可解析**：`name` / `description`（含“何时使用”）/ `whenToUse` / `metadata`。
+3. **引用完整**：SKILL.md 表格 5 个 `references/*.md` + 索引内链接逐条校验存在。
+4. **代码块编译通过**：SKILL.md / patterns.md / troubleshooting.md / testing.md 的 Go 片段全部提取到临时 module（`require udp v0.0.0` + 本地 `replace`）→ `go vet` exit 0。为此修正 5 处片段缺陷（未使用变量、重复 `:=`、`NoticeHandleFunc` 传错函数类型、缺 `Start`、`Set` 回调写法）。
+
+### 与其它文档分工
+
+- **技能（本目录）**：短、可执行、带自检，面向 Agent；
+- **docs/usage-guide.md**：完整教学，面向人类；
+- **README**：协议设计与参考手册；
+- **docs/bench-baseline.md**：可复算的性能/覆盖率数据。
 
 ## 附录 A：旧 TODOLIST 与新需求映射
 

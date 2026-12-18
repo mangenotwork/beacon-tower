@@ -99,8 +99,12 @@ func (l *textLogger) logf(level LogLevel, format string, args ...interface{}) {
 }
 
 // LogStructured 实现 StructuredLogger：输出 `msg key=value ...`（字段按 key 排序，便于检索）。
+// 与 logf 一样遵守自身最低级别（OBS-03：结构化日志也必须被过滤）。
 func (l *textLogger) LogStructured(level string, msg string, fields map[string]string) {
 	if l == nil || l.w == nil {
+		return
+	}
+	if parseLogLevel(level) < l.min {
 		return
 	}
 	l.mu.Lock()
@@ -163,12 +167,18 @@ func (f levelFilterLogger) Errorf(format string, args ...interface{}) {
 	f.next.Errorf(format, args...)
 }
 
+// LogStructured 在透传给下游 StructuredLogger 之前先按自身最低级别过滤（OBS-03）。
+// 早期实现无条件直通，导致 WithLogLevel(Error) 下仍会输出 info 级生效配置与 debug 级包轨迹。
 func (f levelFilterLogger) LogStructured(level string, msg string, fields map[string]string) {
+	lv := parseLogLevel(level)
+	if lv < f.min {
+		return
+	}
 	if sl, ok := f.next.(StructuredLogger); ok {
 		sl.LogStructured(level, msg, fields)
 		return
 	}
-	logStructuredFallback(f.next, parseLogLevel(level), msg, fields)
+	logStructuredFallback(f.next, lv, msg, fields)
 }
 
 func sortedKeys(m map[string]string) []string {
