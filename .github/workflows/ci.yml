@@ -1,9 +1,9 @@
-# beacon-tower CI —— 迭代 0 门禁骨架（v0.1.0 之前）
+# beacon-tower CI —— 发布门禁（v1.0.0 起）
 # 目标：先把 gofmt / build / vet / test(-race) / bench / nightly fuzz 这条流水线固化下来，
 #       让后续每次重构都有可回归的基线。
 # bench 已接入缓存基线回归门禁（benchgate，25% 阈值/1000ns 最小绝对差）；fuzz 时长暂定 60s，后续可收紧。
 # 注意：根模块与 udp 子模块都没有 go.sum，setup-go 一律关闭 cache（cache: false）。
-# _examples/ 已于 v0.1.0 重写为可编译示例：gofmt 门禁与 Linux stable 上的 build/vet 都已纳入。
+# _examples/ 已重写为可编译示例：gofmt 门禁与 Linux stable 上的 build/vet 都已纳入。
 
 name: CI
 
@@ -26,7 +26,7 @@ permissions:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # 1) 格式门禁 + 传输决策守卫：udp/、_examples/、benchgate/
+  # 1) 格式门禁 + 版本一致性 + 传输决策守卫
   # ---------------------------------------------------------------------------
   format:
     name: gofmt (udp + tcp)
@@ -41,15 +41,20 @@ jobs:
           go-version: stable
           cache: false
 
-      - name: Check gofmt (udp + examples + benchgate)
+      - name: Check gofmt (udp + examples + tools)
         run: |
-          out="$(gofmt -l udp _examples benchgate)"
+          out="$(gofmt -l udp _examples benchgate versiongate)"
           if [ -n "$out" ]; then
             echo "::error::以下文件未通过 gofmt，请本地执行 gofmt -w 并提交："
             echo "$out"
             exit 1
           fi
-          echo "gofmt clean: udp/ _examples/ benchgate/ 全部已格式化"
+          echo "gofmt clean: udp/ _examples/ benchgate/ versiongate/ 全部已格式化"
+
+      # 版本唯一源（仓库根 VERSION）与 udp/version.go、README、CHANGELOG 的一致性
+      # （ENG-05：统一版本管理；发布时用 `go run ./versiongate -sync` 回写）。
+      - name: Verify version consistency
+        run: go run ./versiongate
 
       # TRANS-01/TRANS-02 决策守卫：tcp/ 已在 2026-12-18 移除，重新引入必须先更新
       # docs/design-transport.md 并调整 CI（独立 module、独立 tag）。
@@ -93,11 +98,14 @@ jobs:
           go-version: ${{ matrix.go }}
           cache: false
 
-      - name: Build root module
+      - name: Build root module (tools)
         run: go build ./...
 
-      - name: Vet root module
+      - name: Vet root module (tools)
         run: go vet ./...
+
+      - name: Test root module (benchgate + versiongate)
+        run: go test ./...
 
       - name: Build udp module
         working-directory: udp

@@ -2,7 +2,8 @@
 
 **基于 UDP 的应用层网络传输协议库**：为 C/S（Client/Server）架构提供认证加密、确认重传、消息分片重组、断线补发、积压持久化与可嵌入的生命周期管理。
 
-> 当前实现为 `udp/` 子模块的 **v0.1.0「可信」重构**（对应 [PLAN.md](./PLAN.md) 迭代 1，修复 C1–C15；原计划 v0.2 的 REL-05/REL-06「线格式 v2 + 消息分片重组」，以及 §4.3 易用性与 API 的 DX-02/03/06/07、§4.4 性能与容量 PERF-01~05、§4.5 可观测性 OBS-01~04 均已并入本次交付）。线格式与 v0.0.3 **不兼容**，双端必须同时升级。
+> 当前版本：**v1.0.0**（`udp/version.go`、仓库根 [VERSION](./VERSION) 与 [CHANGELOG.md](./CHANGELOG.md) 由 CI `versiongate` 校验一致；自 v1.0.0 起遵守 SemVer 兼容承诺，见「版本策略」）。
+> 当前实现为 `udp/` 子模块的 **v1.0.0**（首个 v1 正式版本；包含「可信」重构、线格式 v2 + 消息分片重组、安全加固、易用性 API、性能与可观测性等全部工作，见 [CHANGELOG.md](./CHANGELOG.md)）。线格式与 v0.0.3 **不兼容**，双端必须同时升级。
 > Go 1.19+，**零第三方依赖**（仅标准库）。**UDP 专用协议库**：不提供 TCP 实现，也不提供传输抽象层（决策与理由见 [docs/design-transport.md](./docs/design-transport.md)）。
 
 ## 特性
@@ -33,7 +34,7 @@
 go get github.com/mangenotwork/beacon-tower/udp
 ```
 
-> `udp/` 是独立 Go module，导入路径为 `github.com/mangenotwork/beacon-tower/udp`。该子模块尚未打 `udp/vX.Y.Z` tag（见 [PLAN.md](./PLAN.md) 迭代 0 遗留项），`go get` 可能解析到伪版本，生产使用请锁定具体 commit。
+> `udp/` 是独立 Go module，导入路径为 `github.com/mangenotwork/beacon-tower/udp`。发版使用带前缀的子模块 tag（`udp/v1.0.0`），`go get .../udp@v1.0.0` 即可；若该 tag 尚未推送，`go get` 会解析到伪版本，生产使用请锁定具体 commit（tag 与发版流程见「版本策略」）。
 
 ### 服务端（完整示例，可直接运行）
 
@@ -807,11 +808,11 @@ mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
 
 ---
 
-## 迁移指南：v0.0.3 → v0.1.0
+## 迁移指南：v0.0.3 → v1.0.0
 
 **线格式不兼容，必须双端同时升级**；只升级一端时旧包会被新端判定为认证/格式失败而丢弃（反之亦然）。
 
-| 变更类别 | v0.0.3 | v0.1.0 |
+| 变更类别 | v0.0.3 | v1.0.0 |
 | --- | --- | --- |
 | 线格式 | 旧版明文签名头（DES-ECB 加密）；建议负载很小，超长仅告警 | **30 B 头**（`magic/version/command/flags/name/counter/payloadLen/fragIndex/fragTotal/msgID`）；AES-256-GCM，完整头作 AAD；单分片超 `maxDatagram` 返回 `ErrPacketTooLarge` |
 | 消息分片 | 无：单条消息必须装进一个数据报（实际约 1 KB 量级），超长仅告警 | 自动分片 + 按包头 `msgID` 重组；单条消息默认 ≤ 64 KiB（可配至 1 MiB）；丢片靠整条消息重传与 msgID 去重补齐 |
@@ -857,7 +858,7 @@ mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
 
 迁移步骤建议：① 先升级服务端并同时升级所有客户端（或灰度期间双端口并行部署两套实例）；② 把所有 `SetServersConf`/`SetClientConf` 改为 `Option`；③ 去掉对 `Run()` 阻塞与信号的依赖，改由宿主调用 `Start`/`Stop`；④ 检查所有 `Put`/`Get`/处理器注册的返回值并处理 `error`；⑤ 需要断线补发的客户端显式配置 `WithBacklogDir`，并按「客户端名称唯一 + 目录隔离」规划文件名；⑥ 更新 `connectCode` / `secret` 为真实凭据（`secret` ≥ 16 字节；不要依赖默认凭据，否则构造返回 `ErrInsecureDefaults`）；⑦ 对外网/多租户场景评估启用 `WithRateLimit` 与 IP/名称 ACL，并为 `RotateSecret` 规划轮换宽限期；⑧ 按需接入 §4.3 新 API（`Context` 版本、`Ping`、`PutResult` 回调、`Set`/`GetFromClient`、`Remove*`），并让所有 `ServersPutFunc` handler 显式返回 `nil`/`error`；⑨ 可选：按需加 `WithQueueFullPolicy`（默认 `QueueFullDrop`，强背压场景用 `QueueFullBlock`）与 `WithBacklogFsync(false)`（用崩溃时可能丢最后一批换取落盘吞吐），二者均为非破坏性新增。⑩ 可选接入 §4.5 可观测性：`OnEvent`/`ClearEventHook` 事件 Hook、`WithLogLevel`/`WithPacketTrace`/`StructuredLogger` 日志分级与脱敏轨迹、`Stats().PrometheusText` + `_examples/metrics` 指标导出——全部为非破坏性新增（`Stats` 仅增加字段、`Logger` 接口未变、`Option` 只增不减），旧调用代码无需修改。旧示例模块结构（每个示例各自独立 module、v0.0.3 API）已删除，参考 `_examples/` 新结构。
 
-> 本版同时包含原计划 v0.2 的 REL-05/REL-06（线格式 v2 + 消息分片重组）与 §4.3 易用性与 API（DX-02/03/06/07），因此任何按旧方案（短明文头）构建的中间版本也**无法互通**：双端必须一起升级到本版，没有兼容开关。
+> v1.0.0 同时包含原计划 v0.2 的 REL-05/REL-06（线格式 v2 + 消息分片重组）与后续 DX/PERF/OBS 全部工作，因此任何按旧方案（短明文头）构建的中间版本也**无法互通**：双端必须一起升级到 v1.0.0，没有兼容开关。
 
 ---
 
@@ -868,13 +869,29 @@ mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
 | v0.0.1 | UDP 协议基础实现、示例 |
 | v0.0.2 | 打包发布、`Put` 回调增加 `ClientInfo` |
 | v0.0.3 | 旧稳定版：明文签名头、DES-ECB、包级全局状态（本次重构的基线） |
-| **v0.1.0（当前代码）** | **「可信」重构**：AEAD 线格式 v2（30 B 包头，msgID/分片字段在包头）、会话盐握手、防重放、消息分片与重组（原计划 v0.2 的 REL-05/REL-06 提前并入）、实例隔离、`Start/Wait/Stop` 生命周期（含 `WaitContext`/`StopContext`）、错误返回、实例级积压与持久化（独立补发循环）、msgID 去重、逐目标 ACK 的 Notice、§4.2 安全加固（SEC-01~09：默认凭据拒绝、挑战-应答双向认证、每 IP 限速与握手防放大、IP/名称 ACL、密钥/连接码轮换）、§4.3 易用性与 API（DX-02/03/06/07：`Context` 化、handler 错误语义与可注销、`StatusCode`/`HandlerCode`/`RemoteError`、`PutResult` 回调、`Set`/`GetFromClient`/`Ping`、示例重写）、`Option` 配置、Logger 注入、`Stats`/在线表、§4.4 性能与容量（PERF-01~05：`WithQueueFullPolicy` 背压策略、解压 flate reader 池化、Notice 8 worker 扇出、benchmark 套件 + `benchgate` CI 回归门禁、`WithBacklogFsync` 积压 fsync 开关）、§4.5 可观测性（OBS-01~04：`Stats` 扩展与 RTT 指数桶近似分位、`OnEvent` 事件 Hook、`WithLogLevel`/`WithPacketTrace`/`StructuredLogger` 日志分级与脱敏轨迹、`Stats().PrometheusText` Prometheus 文本导出与 `_examples/metrics`）。`udp/version.go` 返回 `v0.1.0` |
+| **v1.0.0（当前版本）** | **首个 v1 正式版本**：AEAD 线格式 v2（30 B 包头，msgID/分片字段在包头）、会话盐 + 挑战-应答双向认证、防重放、消息分片与重组（单条 ≤ 64 KiB）、实例隔离、`Start/Wait/Stop` 生命周期（含 `WaitContext`/`StopContext`）、错误返回、实例级积压与持久化（独立补发循环）、msgID 去重、逐目标 ACK 的 Notice、安全加固（默认凭据拒绝、每 IP 限速与握手防放大、IP/名称 ACL、密钥/连接码轮换）、易用性 API（`Context` 化、handler 错误语义与可注销、`StatusCode`/`HandlerCode`/`RemoteError`、`PutResult` 回调、`Set`/`GetFromClient`/`Ping`）、`Option` 配置、Logger 注入、`Stats`/在线表、性能与容量（`WithQueueFullPolicy` 背压、flate reader 池化、Notice 8 worker 扇出、`benchgate` CI 回归门禁、`WithBacklogFsync`）、可观测性（`Stats` 扩展与 RTT 分位、`OnEvent` 事件 Hook、`WithLogLevel`/`WithPacketTrace`/`StructuredLogger`、`PrometheusText` 导出）、`tcp/` 空壳移除与传输层决策。`udp/version.go` 返回 `v1.0.0` |
 
-> 子模块尚未打 `udp/v0.1.0` 之类的 tag（仓库现有 tag 为 `v0.0.1`–`v0.0.3`），tag 策略见 [PLAN.md](./PLAN.md) ENG-05。
->
-> REL-05/REL-06 原为 v0.2 计划内容，已随 v0.1.0 一并交付；因此 v0.1.0 的线格式是带分片字段的 v2，而不是早期设计中的短明文头版本。
+> 版本历史与逐项变更见 [CHANGELOG.md](./CHANGELOG.md)。`v0.1.0` 曾是开发期里程碑名（PLAN 迭代 1 阶段标签），未单独发布；其成果全部包含在 v1.0.0 中。
 
-后续规划（详见 [PLAN.md](./PLAN.md) §6）：v0.2「实用可靠」的顺序语义等（自动分片/重组已提前在 v0.1.0 交付）；v0.3「好用」API 收口（示例已在本次 §4.3 DX 项中重写为可编译的单 module，并纳入 CI）；v0.4「规模」性能与长期稳定性；v1.0 API 冻结。传输层决策（TRANS-01/TRANS-02）已落地：不实现 TCP、不做传输抽象，理由与重新评估条件见 [docs/design-transport.md](./docs/design-transport.md)。
+后续规划（详见 [PLAN.md](./PLAN.md) §6）：v1.0.0 已发布，进入 v1.x 增量阶段——顺序语义工具、`Notice` Context 化、1,000 在线客户端规模压测与长稳 soak、覆盖率补齐、官方指标 histogram 化；破坏性变更只进 v2.0。传输层决策（TRANS-01/TRANS-02）已落地：不实现 TCP、不做传输抽象，理由与重新评估条件见 [docs/design-transport.md](./docs/design-transport.md)。
+
+## 版本策略
+
+- **唯一版本源**：仓库根 [VERSION](./VERSION)（内容形如 `v1.0.0`）。`udp/version.go` 的 `var version`、本 README 的「当前版本」标记、迁移指南标题终点版本、[CHANGELOG.md](./CHANGELOG.md) 首个版本小节，全部由 `go run ./versiongate` 校验一致，CI 强制执行。
+- **发版流程**：
+
+  ```bash
+  echo "v1.1.0" > VERSION
+  go run ./versiongate -sync     # 回写 udp/version.go、README 标记、CHANGELOG 首节标题
+  go run ./versiongate           # 校验 + 提示待打 tag
+  git tag -a udp/v1.1.0 -m "udp/v1.1.0"
+  git tag -a v1.1.0 -m "v1.1.0"  # 根 module 仅含工具，可选
+  git push origin udp/v1.1.0 v1.1.0
+  ```
+
+- **模块与 tag 对应**：库本体是独立 module `github.com/mangenotwork/beacon-tower/udp`，因此**必须打带 `udp/` 前缀的子模块 tag**（`udp/v1.0.0`）才能被 `go get` 解析；根 module 只含 `benchgate`/`versiongate` 工具，其 tag 不用于库分发。
+- **语义化版本承诺**（自 v1.0.0 起）：`MAJOR` 变更 = 破坏性（线格式/导出 API/语义）；`MINOR` = 向后兼容的新增能力（新 Option、新方法、新字段）；`PATCH` = 修复与文档。新增导出符号、给 `Stats` 加字段属 MINOR；删除/改签名属 MAJOR。
+- **线格式版本独立于库版本**：包头内有 `version` 字段（当前为 2），它是**协议**版本，不等于库版本；库升级不一定改线格式，但线格式变更通常意味着库 MAJOR 升级。
 
 ---
 

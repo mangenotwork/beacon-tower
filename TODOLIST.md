@@ -22,12 +22,13 @@
 - &#9745; [udp] 实际应用 -> https://github.com/mangenotwork/website-monitor
 - &#9745; [udp] S端PUT方法增加一个ClientInfo,用于PUT可知client
 - &#9745; [整体] 打包 v0.0.2
-- &#9745; [udp] S端设计一个Set应答，场景如收到C端的PUT可直接Set(作用于get,notice)  -> v0.1.0 `Servers.Set(ClientInfo, ...)`
-- &#9745; [udp] S端Get可以直接针对ClientInfo下发数据 -> v0.1.0 `Servers.GetFromClient/GetFromClientTimeout/GetFromClientContext`
-- &#9745; [udp] Ping包设计，该Ping工具并不向主机发送ICMP请求，而是向服务器发送一个空udp请求,然后获得反馈 -> v0.1.0 `Client.Ping/PingTimeout/PingContext`（`commandPing=0x6`）
+- &#9745; [udp] S端设计一个Set应答，场景如收到C端的PUT可直接Set(作用于get,notice)  -> v1.0.0 `Servers.Set(ClientInfo, ...)`
+- &#9745; [udp] S端Get可以直接针对ClientInfo下发数据 -> v1.0.0 `Servers.GetFromClient/GetFromClientTimeout/GetFromClientContext`
+- &#9745; [udp] Ping包设计，该Ping工具并不向主机发送ICMP请求，而是向服务器发送一个空udp请求,然后获得反馈 -> v1.0.0 `Client.Ping/PingTimeout/PingContext`（`commandPing=0x6`）
 - &#9745; [tcp] 设计tcp -> **已决策不实现（TRANS-01）**：`tcp/` 空壳已移除，理由与重新引入条件见 [docs/design-transport.md](./docs/design-transport.md)
 
 ## 其他设计
 
 - 传输抽象层：**已决策暂不做（TRANS-02）**，见 [docs/design-transport.md](./docs/design-transport.md)
 - 后续需求以 [PLAN.md](./PLAN.md) §4 需求清单为准（REL / SEC / DX / PERF / OBS / ENG / TRANS 分组）。
+- 版本号统一由仓库根 [VERSION](./VERSION) 管理，当前 **v1.0.0**；变更流程见 [README.md](./README.md)「版本策略」与 [PLAN.md](./PLAN.md) §19。

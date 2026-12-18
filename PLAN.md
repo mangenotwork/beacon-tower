@@ -29,7 +29,7 @@
 | 格式 | `gofmt -l .` 报全部 19 个 `.go` 文件 | 已验证；根因是 `core.autocrlf=true` 且无 `.gitattributes` |
 | 本地 `-race` | 不可用：`CGO_ENABLED=0` 且无 gcc/clang，`go test -race` 直接报 "requires cgo" | 已验证；`-race` 门禁必须放到 Linux CI 或 WSL/容器 |
 | CI | 无 `.github/`，无任何自动化门禁 | 目录列举 |
-| 版本一致性 | tag `v0.0.3`，README 写 v0.0.3，而 `udp/version.go` = **v0.0.1**，`tcp/version.go` = **v0.1.1**（`tcp/` 已随 TRANS-01 删除） | 直接对照 |
+| 版本一致性 | **已统一（v1.0.0）**：仓库根 `VERSION` 为唯一版本源，`udp/version.go` / README 标记 / CHANGELOG 首节由 `versiongate` + CI 校验；原 `tcp/version.go` 已随 TRANS-01 删除（历史快照：当时 tag `v0.0.3`、`udp` = v0.0.1、`tcp` = v0.1.1） | `go run ./versiongate` |
 | 子模块版本 | 从未打过 `udp/vX.Y.Z` 这类子模块 tag；实测 `go list -m github.com/mangenotwork/beacon-tower/udp@latest` 只能解析到伪版本 `v0.0.0-20261211085151-6b0027308299` | `git tag` + 模块探测 |
 | 示例 | 6 个示例可读，但注释是 GBK→UTF-8 乱码，且锁死 2023 年伪版本 | 读文件 |
 
@@ -127,8 +127,8 @@
 - [P0] **REL-02** 生命周期：`New` 只构造不联网；`Start(ctx)` / `Stop(ctx)` / `Wait()` / 幂等 `Close`；不接管信号、不 `os.Exit`；可选 `signal.NotifyContext` 示例。→ v0.1
 - [P0] **REL-03** 错误模型：消灭 `_ = err`；`PacketEncode/Decode` 返回可判定错误；解压设上限（防 zip bomb）；超 MTU 明确报错而非静默发送。→ v0.1
 - [P0] **REL-04** ID 生成：标准雪花或原子计数，单实例内严格唯一；修正 workerId 校验与位溢出；禁止每调用新建 worker。→ v0.1
-- [P0] **REL-05** 线格式 v2：增加 magic + version + flags + 长度 + msgId 字段；解包先校验长度与版本；明确与 v0.0.x 的不兼容策略。→ v0.1.0（原计划 v0.2，已提前完成）
-- [P0] **REL-06** 分片与重组：超过单包上限自动分片、乱序重组、超时回收、重复片去重、内存上限；支持 64 KiB。→ v0.1.0（原计划 v0.2，已提前完成）
+- [P0] **REL-05** 线格式 v2：增加 magic + version + flags + 长度 + msgId 字段；解包先校验长度与版本；明确与 v0.0.x 的不兼容策略。→ v1.0.0（原计划 v0.2，已提前完成）
+- [P0] **REL-06** 分片与重组：超过单包上限自动分片、乱序重组、超时回收、重复片去重、内存上限；支持 64 KiB。→ v1.0.0（原计划 v0.2，已提前完成）
 - [P0] **REL-07** 去重与幂等：Put/Notice 携带 `msgId`(+seq)，接收端滑动窗口去重；ACK 重发不导致业务重复执行。→ v0.2
 - [P0] **REL-08** 在线重传：已连接时未 ACK 的消息定时重传（指数退避 + 上限 + 抖动），与积压队列统一调度，不再只靠重连。→ v0.2
 - [P1] **REL-09** 顺序语义：同一 `(client,label)` 的 Put 保证 FIFO（按 seq 排序或明确文档化为「不保证顺序」并给业务侧排序工具）。→ v0.2
@@ -180,14 +180,14 @@
 - [P0] **ENG-02** 丢包/乱序测试代理：用标准库自研可注入丢包/延迟/乱序的 UDP 代理（仅测试工具，保持零依赖）。→ 迭代 0
 - [P0] **ENG-03** CI 门禁：GitHub Actions（Linux/Windows/macOS + Go 1.19/1.21+ 矩阵）：gofmt、vet、`test -race`（Linux 必跑，Windows 本地无 cgo 跑不了）、fuzz 定时、覆盖率、bench 回归。→ 迭代 0
 - [P0] **ENG-04** 格式与换行：新增 `.gitattributes`（`*.go text eol=lf`），`gofmt -l` 清零。→ 迭代 0
-- [P0] **ENG-05** 版本与发布：`Version()` 与 tag 一致（ldflags 注入）；udp 子模块打 `udp/vX.Y.Z` tag；CHANGELOG（Keep a Changelog）；语义化版本 + 0.x 阶段破坏性变更政策。→ 迭代 0 起
+- [P0] **ENG-05** 版本与发布：**已完成（v1.0.0）**——仓库根 `VERSION` 为唯一版本源，`versiongate` 校验/回写 `udp/version.go`、README 标记与 CHANGELOG 首节；`udp/vX.Y.Z` 子模块 tag 规则、Keep a Changelog 格式 CHANGELOG、SemVer 兼容承诺均已落地。→ 已完成
 - [P1] **ENG-06** 文档一致性：README 中的 API 表与实际签名对齐（可用脚本/示例编译校验）；所有导出符号有注释。→ v0.3
 - [P2] **ENG-07** 仓库治理：issue/PR 模板、贡献指南、安全策略（漏洞上报）、LICENSE 保持 MIT；维持零依赖（`go mod verify`）。→ v0.4
 
 ### 4.7 传输扩展（TRANS）
 
-- [P1] **TRANS-01** `tcp/` 去留决策：`tcp/` 目前只有 `version.go`，README 却宣称「规划中」。**已决策移除目录与 README 声明**，真实需求出现后再立项（避免半成品误导用户）。→ 已完成（v0.1.0，见 §18）
-- [P2] **TRANS-02** 传输抽象：暂不做 `Transport` 接口抽象（UDP/TCP 语义差异大，过早抽象会绑死协议核心）。**已决策不抽象**，触发条件与改动清单见 [docs/design-transport.md](./docs/design-transport.md)。→ 已决策（v0.1.0，见 §18）
+- [P1] **TRANS-01** `tcp/` 去留决策：`tcp/` 目前只有 `version.go`，README 却宣称「规划中」。**已决策移除目录与 README 声明**，真实需求出现后再立项（避免半成品误导用户）。→ 已完成（随 v1.0.0 发布，见 §18）
+- [P2] **TRANS-02** 传输抽象：暂不做 `Transport` 接口抽象（UDP/TCP 语义差异大，过早抽象会绑死协议核心）。**已决策不抽象**，触发条件与改动清单见 [docs/design-transport.md](./docs/design-transport.md)。→ 已决策（随 v1.0.0 发布，见 §18）
 
 ---
 
@@ -208,6 +208,10 @@
 迭代0 地基(0.5–1周) → v0.1.0 可信(2–3周) → v0.2.0 实用可靠(3–4周)
                     → v0.3.0 好用(2–3周) → v0.4.0 规模与打磨(2–4周) → v1.0.0 冻结(1–2周)
 ```
+
+> **实际执行（2026-12-18）**：上述 v0.1.0–v0.4.0 各阶段的能力按 §4 需求清单分批并行交付，
+> 未按版本号逐个发布，最终一次性以 **v1.0.0** 发布（版本统一管理见 §19）。
+> 本文档保留原路线图作为规划记录；`v0.1.0`–`v0.4.0` 均为开发期里程碑名，不对应已发布的 tag。
 > 假设：单人业余投入。总周期约 3–4 个月；若全职可压缩到 4–6 周。
 
 ### 迭代 0：地基（不改变协议行为）——P0 部分已完成（2026-12-12）
@@ -223,13 +227,13 @@
 
 **范围（迭代 0 剩余，未随 P0 执行）**
 - [ ] 工作区换行重规范化（`git add --renormalize .`，避免大 diff 与并行改动冲突，放到下一个干净窗口）。
-- [ ] 版本号对齐（`udp/version.go` v0.0.1 vs tag v0.0.3）+ `udp/v0.0.4` 子模块 tag 演练。
+- [x] 版本号统一：仓库根 `VERSION` 为唯一源，`versiongate` 校验 + `-sync` 回写；当前版本 **v1.0.0**（见 §19）。
 - [ ] README「已知限制」与审计结论对齐（把 C1–C15 写进 issue 清单）。
 
 **验收门槛**：本地 `go vet` / `go test ./...` 全绿（已完成，覆盖率 udp 71.5% / proxy 88.5%）；benchmark 有数字（已完成）；**CI 三平台全绿待首次 push 验证**（本地 Windows 无 cgo，无法跑 `-race`）；无协议行为变更（已完成：库源码零改动）。
 **风险**：为不可工作行为写死测试 → 只固化"确实正确"的行为，其余标注预期变更；集成测试受包级全局状态限制只能单 client（见 bench-baseline §4.2），v0.2 REL-13 后解除。
 
-### 迭代 1：v0.1.0 「可信」——先能放心嵌进宿主程序
+### 迭代 1：「可信」——先能放心嵌进宿主程序（成果随 v1.0.0 发布，开发期里程碑名 v0.1.0）
 
 **目标**：解决"进程级隐患"，让库可嵌入、可观测、出错可判定、默认安全。
 **破坏性**：是（API + 配置 + 日志 + 信号处理）。
@@ -368,7 +372,7 @@
 - [ ] 按 §1.3 / §4 生成 GitHub issues（C1–C15 为 bug，REL/SEC/DX/PERF/OBS/ENG 为 feature）。
 - [ ] 加 `.gitattributes`（`*.go text eol=lf`）+ `gofmt -w` 全量，提交一次纯格式 commit。
 - [ ] 加 `.github/workflows/ci.yml`：gofmt 检查、`go vet`、`go build`、`go test -race`。
-- [ ] 修 `udp/version.go` 与 README/tag 不一致；制定 tag 规则（根仓库 vs 子模块）。（`tcp/version.go` 已随 TRANS-01 删除，不再需要对齐）
+- [x] 修 `udp/version.go` 与 README/tag 不一致；制定 tag 规则（根仓库 vs 子模块）→ 见 §19（`udp/v1.0.0` 子模块 tag 规则已写入 README「版本策略」）。
 - [ ] 补 3 个最小测试：编解码往返、签名校验、手写 C/S 往返（先建立测试骨架）。
 - [ ] README「已知限制」按本计划 §1.3 更新（把问题列清楚，比隐藏更专业）。
 
@@ -395,9 +399,9 @@
 
 **进入迭代 1 前的输入**：把 C1–C15 拆成 issue；对 D1–D10 拍板（尤其 D3/D4/D5/D6）；`ClientDiscard` 真实时间轮超时路径目前仍缺用例（需 REL-02 可停止的 Run 才方便测）。
 
-## 12. v0.1.0 缺陷修复记录（2026-12-17，已完成）
+## 12. 缺陷修复记录（C1–C15，2026-12-17，已完成；随 v1.0.0 发布）
 
-**结论**：§1.3 的 **C1–C15 全部修复**。库从「能跑通的 UDP 协议实现」升级为「可嵌入宿主、可回归、弱网可用」的 v0.1.0 基线。
+**结论**：§1.3 的 **C1–C15 全部修复**。库从「能跑通的 UDP 协议实现」升级为「可嵌入宿主、可回归、弱网可用」的基线（随 v1.0.0 发布）。
 
 **主要交付**
 
@@ -416,7 +420,7 @@
 
 - 已完成：REL-01/02/03/04/07/08/10/11/12/13、SEC-01/02/03/04/05、DX-01/04/05、PERF-01/02（zlib writer 池化）、PERF-04（benchmark）、OBS-01（Stats）、ENG-01（测试骨架）、ENG-03（CI 更新）。
 - 部分完成：DX-03（注册返回 error/panic 回 badReq，Put handler 仍无返回值）、DX-06（README/GoDoc 已重写，示例待 v0.3）、OBS-03（结构化文本日志，未加包轨迹）。
-- 未开始（后续版本）：SEC-06（服务端身份双向认证，v0.2）、REL-09（顺序语义，文档化「不保证顺序」，未做业务侧排序工具）、DX-02（Context API，v0.3）、DX-07（Set 应答/Ping/Get 指定 ClientInfo，v0.3）、OBS-02/04、子模块 `udp/v0.1.0` tag 与 CI 首推验证（TRANS-01/02 已完成，见 §18）。
+- 未开始（后续版本）：SEC-06（服务端身份双向认证，v0.2）、REL-09（顺序语义，文档化「不保证顺序」，未做业务侧排序工具）、DX-02（Context API，v0.3）、DX-07（Set 应答/Ping/Get 指定 ClientInfo，v0.3）、OBS-02/04、子模块 `udp/v1.0.0` tag 与 CI 首推验证（TRANS-01/02 已完成，见 §18；版本统一见 §19）。
 - **REL-05 / REL-06 已在本轮补完成（原计划 v0.2，提前合入），见 §13。**
 
 ### 12.2 破坏性变更（迁移必读）
@@ -428,7 +432,7 @@
 
 ## 13. REL-01 ~ REL-13 补充执行记录（2026-12-17）
 
-**结论**：§4.1 的 REL-01 ~ REL-13 已全部满足（REL-09 按计划采用「文档化不保证顺序」的可选分支）。其中 REL-05（线格式 v2）与 REL-06（分片重组）原计划在 v0.2 完成，本轮提前合入 v0.1.0（尚未打 tag，不存在外部兼容负担）。
+**结论**：§4.1 的 REL-01 ~ REL-13 已全部满足（REL-09 按计划采用「文档化不保证顺序」的可选分支）。其中 REL-05（线格式 v2）与 REL-06（分片重组）原计划在 v0.2 完成，本轮提前合入（当时尚未发布，不存在外部兼容负担；后统一以 v1.0.0 发布）。
 
 | 需求 | 状态 | 本轮新增/证据 |
 | --- | --- | --- |
@@ -538,6 +542,51 @@
 **验证**：`go build ./...`/`go vet ./...`（根 module、udp、_examples）全部通过；`go test ./...` 全绿；LF 模拟 `gofmt -l udp _examples benchgate` 干净；`actionlint` 0 告警；本地模拟 `tcp/` 重建可让守卫生效（见下）。
 
 **影响**：删除 `tcp/` 是**非破坏性**变更（无任何代码引用它，module path 不变）；下游安装路径始终是 `go get github.com/mangenotwork/beacon-tower/udp`。README 不再出现「TCP 规划中」这类无法兑现的承诺。
+
+## 19. 版本统一管理与 v1.0.0 发布（2026-12-18，ENG-05）
+
+**结论**：版本号从「散落在多个文件、彼此不一致」改为**单一版本源 + 自动校验 + 自动回写**，当前版本统一为 **v1.0.0**。
+
+### 19.1 唯一版本源与校验链
+
+| 项 | 内容 |
+| --- | --- |
+| 唯一版本源 | 仓库根 [`VERSION`](./VERSION)，内容 `v1.0.0` |
+| 必须与之一致的位置 | `udp/version.go` 的 `var version`；README「当前版本：**vX.Y.Z**」标记；README 迁移指南标题终点；`CHANGELOG.md` 首个版本小节标题 |
+| 校验工具 | `go run ./versiongate`（根 module 工具，零依赖）：逐项比对，不一致即非零退出并给出 got/want；另提示子模块 tag 是否已打（发布步骤，不阻塞 CI） |
+| 自动回写 | `go run ./versiongate -sync`：从 VERSION 回写上述三处；`-sync -v=v1.1.0` 可一步完成「改 VERSION + 回写」 |
+| CI 门禁 | `.github/workflows/ci.yml` 的 `Verify version consistency` 步骤（格式 job），任何漂移导致构建失败 |
+| tag 规则 | 库本体是独立 module，**必须**打 `udp/vX.Y.Z` 子模块 tag；根 tag `vX.Y.Z` 仅标记工具/仓库快照，不用于库分发 |
+
+### 19.2 本次调整明细
+
+- `VERSION` 新建为 `v1.0.0`；`udp/version.go` 由 v0.1.0 → **v1.0.0**，注释说明「唯一版本源」与 SemVer 承诺。
+- README：顶部新增「当前版本：**v1.0.0**」标记行并改为 v1.0.0 定位；迁移指南标题 `v0.0.3 → v1.0.0`；版本历史表当前行改 v1.0.0；新增「版本策略」小节（单一版本源、发版流程、模块与 tag 对应、SemVer 承诺、线格式版本独立于库版本）。
+- 新增 [`CHANGELOG.md`](./CHANGELOG.md)（Keep a Changelog 格式）：`[1.0.0]` 小节列新增/变更/移除/迁移，并保留 v0.0.1–v0.0.3 历史条目。
+- 新增 `versiongate/`（`main.go` + 7 组单测：版本源解析与归一化、四项漂移检测、`-sync` 回写且不破坏其他内容、SemVer 正则、从子目录定位仓库根）。
+- CI：格式门禁加入 `versiongate`；新增版本一致性步骤；根 module 步骤改为 `Build/Vet/Test root module (tools)`（覆盖 `benchgate` + `versiongate`）。
+- 历史一致性：`v0.1.0` 明确为**开发期里程碑名**（未单独发布），其成果全部包含在 v1.0.0；PLAN 中 §12–§18 的阶段性记录保留原编号与日期，不回改历史。
+
+### 19.3 验证
+
+- `go run ./versiongate`：4 项检查全 OK（`udp/version.go` / README 当前版本 / README 迁移目标 / CHANGELOG 首节），并提示 `udp/v1.0.0` tag 待打。
+- `go test ./versiongate/`：7 组用例全绿（含 5 个漂移子场景与 `-sync` 回写）。
+- `go build ./...` / `go vet ./...`（根 module 含两个工具）通过；CI YAML 通过 actionlint。
+- `go test ./udp/...` 全绿（版本常量变更不影响库行为）。
+
+### 19.4 发布步骤（未执行的部分）
+
+tag 与推送属于发布动作，需要先提交本次改动：
+
+```bash
+git add -A && git commit -m "release: v1.0.0"
+git tag -a udp/v1.0.0 -m "udp/v1.0.0"
+git tag -a v1.0.0 -m "v1.0.0"
+git push origin main udp/v1.0.0 v1.0.0
+go run ./versiongate      # 再校验一次（tag 提示应变为已就绪）
+```
+
+**v1.0.0 的含义与承诺**：自本版本起对外 API 遵守 SemVer——`MAJOR` 为破坏性（线格式/导出 API/语义）、`MINOR` 为向后兼容新增（新 Option/方法/`Stats` 字段）、`PATCH` 为修复与文档。线格式自带 `version` 字段（当前为 2），是**协议版本**，独立于库版本。
 
 ## 附录 A：旧 TODOLIST 与新需求映射
 
